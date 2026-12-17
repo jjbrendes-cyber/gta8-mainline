@@ -82,5 +82,6 @@ from the Armbian `uwe5622` Wi-Fi driver.
 
 ## Credits
 
-Built by Jake, who handles the hardware, the testing and the direction, with Claude Code doing the driver and
-build work. Thanks to the UBports, postmarketOS and Armbian communities, and to Samsung for publishing the kernel source.
+Built by Jake using Claude Code.
+
+Thanks to the UBports, postmarketOS and Armbian communities, and to Samsung for publishing the kernel source.
