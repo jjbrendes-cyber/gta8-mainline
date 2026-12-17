@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Galaxy Tab A8 display, real DRM/KMS: sprd DPU (r4p0) + DSI host (r1p0, sharkl5 D-PHY)
+ * + HX83102E panel. Append to ums512-gta8-test.dts AFTER the old display block.
+ *
+ * Replaces the first-stage "samsung,gta8-disp" node. The simple-framebuffer@9e000000 node
+ * is KEPT on purpose: simpledrm shows the bootloader logo / early console, and sprd_drm
+ * removes it at bind (aperture_remove_all_conflicting_devices) before taking over.
+ * Needs: GIC/GPIO headers (already included by the test dts) and &ap_gpio (test dts).
+ *
+ * Extra "reg" windows (ap-ahb, ap-clk, pmu) are the SoC glue registers that
+ * sprd_ums512_glue.c programs directly; they are ioremapped, not requested, because
+ * ap_ahb_regs/pmu_apb_regs are syscons owned by other drivers.
+ */
+
+/ {
+	/delete-node/ gta8-disp;
+
+	display-subsystem {
+		compatible = "sprd,display-subsystem";
+		ports = <&dpu_port>;
+	};
+
+	dpu: dpu@20300000 {
+		compatible = "sprd,ums512-dpu";
+		reg = <0x0 0x20300000 0x0 0x1000>,	/* DPU + IOMMU-VAU @0x800 */
+		      <0x0 0x20100000 0x0 0x2000>,	/* AP_AHB: gates, resets, QoS (+0x1000 set alias) */
+		      <0x0 0x20200000 0x0 0x1000>;	/* AP_CLK: dispc0 core/dpi muxes */
+		reg-names = "dpu", "ap-ahb", "ap-clk";
+		interrupts = <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>;
+
+		dpu_port: port {
+			dpu_out: endpoint {
+				remote-endpoint = <&dsi_in>;
+			};
+		};
+	};
+
+	dsi: dsi@20400000 {
+		compatible = "sprd,ums512-dsi-host";
+		reg = <0x0 0x20400000 0x0 0x1000>,	/* DSI host + D-PHY test interface */
+		      <0x0 0x20100000 0x0 0x2000>,	/* AP_AHB */
+		      <0x0 0x20200000 0x0 0x1000>,	/* AP_CLK (DPI clock = D-PHY / 6) */
+		      <0x0 0x327e0000 0x0 0x1000>;	/* PMU_APB: ANALOG_PHY_PD_CFG 0x35c bit3 */
+		reg-names = "dsi", "ap-ahb", "ap-clk", "pmu";
+		interrupts = <GIC_SPI 30 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 31 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dsi_in: endpoint {
+					remote-endpoint = <&dpu_out>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				dsi_out: endpoint {
+					remote-endpoint = <&panel_in>;
+				};
+			};
+		};
+
+		panel@0 {
+			compatible = "samsung,gta8-hx83102e";
+			reg = <0>;
+			reset-gpios = <&ap_gpio 50 GPIO_ACTIVE_HIGH>;
+			avdd-gpios = <&ap_gpio 139 GPIO_ACTIVE_HIGH>;
+			avee-gpios = <&ap_gpio 138 GPIO_ACTIVE_HIGH>;
+
+			port {
+				panel_in: endpoint {
+					remote-endpoint = <&dsi_out>;
+				};
+			};
+		};
+	};
+};

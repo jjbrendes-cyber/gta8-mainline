@@ -1,0 +1,718 @@
+diff -ruN a/drivers/misc/unisoc-wcn/Makefile b/drivers/misc/unisoc-wcn/Makefile
+--- a/drivers/misc/unisoc-wcn/Makefile	2026-12-17 05:41:51.697606668 -0600
++++ b/drivers/misc/unisoc-wcn/Makefile	2026-12-17 05:41:51.722046002 -0600
+@@ -1,4 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+ # Unisoc WCN marlin3 minimal CP2 boot (Galaxy Tab A8), built in.
+ obj-y += unisoc_wcn.o
+-unisoc_wcn-y := wcn_sdio.o wcn_boot.o
++unisoc_wcn-y := wcn_sdio.o wcn_boot.o wcn_data.o
+diff -ruN a/drivers/misc/unisoc-wcn/wcn.h b/drivers/misc/unisoc-wcn/wcn.h
+--- a/drivers/misc/unisoc-wcn/wcn.h	2026-12-17 05:41:51.701611257 -0600
++++ b/drivers/misc/unisoc-wcn/wcn.h	2026-12-17 05:41:51.724741342 -0600
+@@ -169,6 +169,7 @@
+ 
+ struct sdio_func;
+ struct gpio_desc;
++struct wcn_data;
+ struct regmap;
+ 
+ struct wcn_dev {
+@@ -178,6 +179,7 @@
+ 	struct gpio_desc *rx_gpio;	/* optional: m2-wakeup-ap (data irq) */
+ 	struct gpio_desc *pub_gpio;	/* optional: m2-to-ap-irq (pub int) */
+ 	struct regmap *pmic;		/* sc2730 ADI regmap, may be NULL */
++	struct wcn_data *data;		/* wcn_data.c state (data channel check) */
+ 	u8 *buf;			/* WCN_PACKET_SIZE DMA-able bounce */
+ 	u8 *rxbuf;			/* WCN_RX_RECVBUF_LEN */
+ 	unsigned int rx_dtbs;		/* next rx read length */
+@@ -202,4 +204,10 @@
+ int wcn_sdio_init(struct wcn_dev *wd);
+ void wcn_sdio_exit(struct wcn_dev *wd);
+ 
++/* wcn_boot.c */
++u8 wcn_pub_int_poll(struct wcn_dev *wd);
++
++/* wcn_data.c: packet-mode data channel (AT / loopcheck) */
++void wcn_data_check(struct wcn_dev *wd);
++
+ #endif /* __UNISOC_WCN_H__ */
+diff -ruN a/drivers/misc/unisoc-wcn/wcn_boot.c b/drivers/misc/unisoc-wcn/wcn_boot.c
+--- a/drivers/misc/unisoc-wcn/wcn_boot.c	2026-12-17 05:41:51.709562310 -0600
++++ b/drivers/misc/unisoc-wcn/wcn_boot.c	2026-12-17 05:41:51.728702335 -0600
+@@ -299,8 +299,8 @@
+ 	return 0;
+ }
+ 
+-/* PUB_INT poll instead of the vendor pub_int_isr()/thread (sdio_int.c:87) */
+-static u8 wcn_pub_int_poll(struct wcn_dev *wd)
++/* PUB_INT poll instead of the vendor pub_int_isr()/thread (sdio_int.c:87); also used by wcn_data.c */
++u8 wcn_pub_int_poll(struct wcn_dev *wd)
+ {
+ 	u8 sts = 0;
+ 
+@@ -465,136 +465,6 @@
+ 	wcn_writel(wd, WCN_PD_GNSS_SS_AON_CFG4, nv);
+ }
+ 
+-/* ---- one loopcheck: packet tx (sdiohal_tx.c:13) + rx (sdiohal_rx.c:211) */
+-
+-static u32 wcn_puh(unsigned int type, unsigned int sub, unsigned int len, bool eof)
+-{
+-	return FIELD_PREP(WCN_PUH_TYPE, type) | FIELD_PREP(WCN_PUH_SUBTYPE, sub) |
+-	       FIELD_PREP(WCN_PUH_LEN, len) | (eof ? WCN_PUH_EOF : 0);
+-}
+-
+-static int wcn_tx_at(struct wcn_dev *wd, const char *cmd)
+-{
+-	unsigned int len = strlen(cmd), used;
+-
+-	memset(wd->buf, 0, WCN_BLK_SIZE * 2);
+-	put_unaligned_le32(wcn_puh(0, WCN_CHN_AT_TX, len, false), wd->buf);
+-	memcpy(wd->buf + 4, cmd, len);
+-	used = 4 + WCN_ALIGN_4(len);
+-	put_unaligned_le32(wcn_puh(0, 0, 0, true), wd->buf + used);	/* eof */
+-	used += 4;
+-	dev_info(wd->dev, "tx chn %d: %s", WCN_CHN_AT_TX, cmd);
+-	return wcn_pt_write(wd, wd->buf, WCN_ALIGN_BLK(used));
+-}
+-
+-/* vendor sdiohal_rx_adapt_set_dtbs() */
+-static void wcn_rx_set_dtbs(struct wcn_dev *wd, unsigned int len)
+-{
+-	unsigned int off;
+-
+-	if (!len) {
+-		wd->rx_dtbs = WCN_MAX_PAC_SIZE;
+-		return;
+-	}
+-	off = (len >> 10) + 1;
+-	len = WCN_ALIGN_BLK(len + 8 * off + 64);
+-	wd->rx_dtbs = min_t(unsigned int, len, WCN_RX_RECVBUF_LEN);
+-}
+-
+-static void wcn_rx_parse(struct wcn_dev *wd, unsigned int valid)
+-{
+-	unsigned int pos = 0;
+-
+-	while (pos + 4 <= valid && pos + 4 <= wd->rx_dtbs) {
+-		u32 h = get_unaligned_le32(wd->rxbuf + pos);
+-		unsigned int type = FIELD_GET(WCN_PUH_TYPE, h);
+-		unsigned int sub = FIELD_GET(WCN_PUH_SUBTYPE, h);
+-		unsigned int len = FIELD_GET(WCN_PUH_LEN, h);
+-		unsigned int chn = sub + WCN_CHN_TX_NUM;
+-		unsigned int show;
+-
+-		if (h & WCN_PUH_EOF)
+-			break;
+-		if (h & WCN_PUH_CSUM)
+-			len += 2;
+-		if (!len || pos + 4 + len > wd->rx_dtbs) {
+-			dev_warn(wd->dev, "rx: bad puh 0x%08x at %u\n", h, pos);
+-			break;
+-		}
+-		show = min(len, 96u);
+-		dev_info(wd->dev, "rx type %u chn %u (%s) len %u: %*pE\n", type, chn,
+-			 chn == WCN_CHN_LOOPCHECK_RX ? "loopcheck" :
+-			 chn == WCN_CHN_AT_RX ? "atcmd" :
+-			 chn == WCN_CHN_ASSERT_RX ? "ASSERT" :
+-			 chn == WCN_CHN_RING_RX ? "log" : "other",
+-			 len, show, wd->rxbuf + pos + 4);
+-		if (type != 0xf && chn == WCN_CHN_LOOPCHECK_RX)
+-			wd->loopcheck_ack = true;
+-		pos += 4 + WCN_ALIGN_4(len);
+-	}
+-}
+-
+-/* one rx pass (non-ADMA variant of sdiohal_rx_thread); returns next dtbs */
+-static int wcn_rx_once(struct wcn_dev *wd)
+-{
+-	unsigned int len = wd->rx_dtbs, valid, next;
+-	int ret;
+-
+-	ret = wcn_pt_read(wd, wd->rxbuf, len);
+-	if (ret)
+-		return ret;
+-	next = get_unaligned_le32(wd->rxbuf + len - 4);
+-	valid = get_unaligned_le32(wd->rxbuf + len - 8);
+-	dev_info(wd->dev, "rx read %u: valid %u, next dtbs %u, head %*ph\n",
+-		 len, valid, next, 16, wd->rxbuf);
+-	wcn_rx_parse(wd, min(valid, len));
+-	wcn_rx_set_dtbs(wd, next);
+-	return next;
+-}
+-
+-static void wcn_loopcheck(struct wcn_dev *wd)
+-{
+-	char cmd[64];
+-	u64 now = local_clock(), boot = wd->boot_ns;
+-	ktime_t end;
+-	int i, ret;
+-
+-	snprintf(cmd, sizeof(cmd), "at+loopcheck=%llu,%llu\r\n",
+-		 div_u64(now, NSEC_PER_MSEC), div_u64(boot, NSEC_PER_MSEC));
+-	wcn_rx_set_dtbs(wd, 0);
+-	if (wcn_tx_at(wd, cmd)) {
+-		dev_err(wd->dev, "loopcheck tx failed\n");
+-		return;
+-	}
+-
+-	if (!wd->rx_gpio) {
+-		/* no data-irq gpio in DT: one blind read after 200 ms */
+-		msleep(200);
+-		dev_info(wd->dev, "no m2-wakeup-ap gpio: doing one blind rx read\n");
+-		wcn_rx_once(wd);
+-		goto out;
+-	}
+-
+-	end = ktime_add_ms(ktime_get(), 4000);	/* vendor waits 4 s */
+-	while (!wd->loopcheck_ack && ktime_before(ktime_get(), end)) {
+-		wcn_pub_int_poll(wd);
+-		if (!gpiod_get_value_cansleep(wd->rx_gpio)) {
+-			usleep_range(2000, 4000);
+-			continue;
+-		}
+-		for (i = 0; i < 16; i++) {	/* drain while CP2 says more */
+-			ret = wcn_rx_once(wd);
+-			if (ret <= 0)
+-				break;
+-		}
+-	}
+-out:
+-	if (wd->loopcheck_ack)
+-		dev_info(wd->dev, "loopcheck OK - CP2 is alive\n");
+-	else
+-		dev_err(wd->dev, "no loopcheck ack from CP2\n");
+-}
+-
+ /* ------------------------------------------------------------------------ */
+ 
+ static void wcn_boot_work(struct work_struct *work)
+@@ -685,8 +555,8 @@
+ 		wcn_gnss_pd_close(wd);
+ 
+ 	if (loopcheck) {
+-		dev_info(wd->dev, "step 9: one loopcheck\n");
+-		wcn_loopcheck(wd);
++		dev_info(wd->dev, "step 9: data channel check (wcn_data.c: ADMA-layout rx, gpio 32 polling, AT + loopcheck)\n");
++		wcn_data_check(wd);
+ 	}
+ 	wcn_pub_int_poll(wd);
+ 	dev_info(wd->dev, "done\n");
+diff -ruN a/drivers/misc/unisoc-wcn/wcn_data.c b/drivers/misc/unisoc-wcn/wcn_data.c
+--- a/drivers/misc/unisoc-wcn/wcn_data.c	1969-12-31 18:00:00.000000000 -0600
++++ b/drivers/misc/unisoc-wcn/wcn_data.c	2026-12-17 05:41:51.729643374 -0600
+@@ -0,0 +1,513 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Unisoc WCN (marlin3 lite) packet-mode data channel check for the Galaxy
++ * Tab A8 on mainline: wake CP2, drain what it queued during boot, send
++ * "at+spatgetcp2info" (the vendor's first AT command, reply on channel 13)
++ * and "at+loopcheck=..." (reply on channel 12), and log enough to tell from
++ * one run which part of the host side is wrong.
++ *
++ * Why this exists (see wifi/datachan/NOTES.md): test 60 booted CP2 but got
++ * no loopcheck ack. The likely cause is the RX layout. The Samsung DT has
++ * "adma-rx" and the CP2 firmware is built for it: without an sdio_config
++ * word in the sync block (Samsung's block is 28 bytes, so none is ever
++ * written) the firmware default is "sdio_rx_mode 0 = adma" (Armbian
++ * uwe5622 platform/wcn_boot.c:199-217 documents the bits). In ADMA layout
++ * the host reads, in ONE CMD53 from func1 0x20:
++ *     pac_num slots of MAX_PAC_SIZE (1680) bytes, one packet per slot,
++ *     + one 840-byte "dtbs" block whose last 8 bytes are
++ *       [valid_len][number of packets for the NEXT read]
++ * (vendor sdiohal_config_packer_chain() sdio/sdiohal_main.c:240-275 and
++ * sdiohal_rx_thread() sdio/sdiohal_rx.c:264-300, sdiohal_rx_list_parser()
++ * :95; first read uses pac_num 1, sdiohal_rx_adapt_set_pac_num(1) :242).
++ * Our old code read 1680 bytes in the SDMA layout (trailer at 1672,
++ * contiguous packets, "next" = bytes) and did it once, blind, 200 ms after
++ * the tx because no data-irq gpio was in the DT.
++ *
++ * RX trigger = CP2's GPIO1 -> AP gpio 32 ("m2-wakeup-ap-gpios", vendor
++ * sdiohal_parse_dt() :972, request_irq IRQF_TRIGGER_HIGH :1181, level
++ * re-armed after each drain :352/:819). We poll the level (and count
++ * rising edges with a do-nothing irq for the log). TX layout is the same in
++ * both modes ([puh][payload][eof puh] padded to 840; sdiohal_tx.c:13 vs
++ * config_packer_chain dir=write), so it is unchanged.
++ *
++ * Module params (bootargs unisoc_wcn.<name>=...): rx_adma, rx_wait_ms,
++ * cp_wakeup, get_ver, blind_rx, cccr_ien, gpio_irqs.
++ */
++#include <linux/atomic.h>
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/sched/clock.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#include "wcn.h"
++
++static bool rx_adma = true;
++module_param(rx_adma, bool, 0444);
++MODULE_PARM_DESC(rx_adma, "rx layout: 1 = vendor ADMA (pac slots + 840-byte dtbs trailer, default), 0 = SDMA (old test-60 code)");
++
++static unsigned int rx_wait_ms = 4000;
++module_param(rx_wait_ms, uint, 0444);
++MODULE_PARM_DESC(rx_wait_ms, "wait for each reply (vendor loopcheck waits 4 s)");
++
++static bool cp_wakeup = true;
++module_param(cp_wakeup, bool, 0444);
++MODULE_PARM_DESC(cp_wakeup, "write CP_SLP_CTL(0x1a2)=0 before each tx and wait for BTWF_SLP_STS awake (vendor slp_mgr_wakeup)");
++
++static bool get_ver = true;
++module_param(get_ver, bool, 0444);
++MODULE_PARM_DESC(get_ver, "send at+spatgetcp2info before the loopcheck (vendor's first AT, reply 'WCN_VER:...' on chn 13)");
++
++static bool blind_rx = true;
++module_param(blind_rx, bool, 0444);
++MODULE_PARM_DESC(blind_rx, "if nothing was received, do one read anyway at the end (may cost a 10 s CMD53 timeout)");
++
++static bool cccr_ien;
++module_param(cccr_ien, bool, 0444);
++MODULE_PARM_DESC(cccr_ien, "set CCCR IEN (0x04) master+F1 so CCCR INT (0x05) shows in-band irqs in the dumps (host irq stays off)");
++
++static bool gpio_irqs = true;
++module_param(gpio_irqs, bool, 0444);
++MODULE_PARM_DESC(gpio_irqs, "count rising edges on gpio 32/94 with a do-nothing irq handler (log only)");
++
++#define WCN_DTBS_SIZE		WCN_BLK_SIZE	/* SDIOHAL_DTBS_BUF_SIZE */
++#define WCN_MAX_RX_PAC		100		/* MAX_CHAIN_NODE_NUM */
++#define WCN_CHN_NUM		26		/* SDIO_CHANNEL_NUM */
++#define WCN_MAX_READS		64		/* safety cap for this one-shot test */
++#define WCN_MAX_PKT_LOGS	40
++
++struct wcn_data {
++	atomic_t rx_irqs, pub_irqs;
++	int rx_irq, pub_irq;
++	unsigned int pac_num;		/* ADMA: packets in the next read */
++	unsigned int dtbs;		/* SDMA: bytes in the next read */
++	unsigned int reads, read_errs, empty_reads, pkts, bad, pkt_logs;
++	unsigned int chn_pkts[WCN_CHN_NUM];
++	unsigned int rx_rises_seen;	/* 0->1 transitions seen by polling */
++	bool got_at, got_loop, gpio_stuck;
++	int last_rx_lvl, base_rx_lvl, base_pub_lvl;
++	ktime_t t0;
++};
++
++static int wcn_lvl(struct gpio_desc *g)
++{
++	return g ? gpiod_get_raw_value_cansleep(g) : -1;
++}
++
++static s64 wcn_ms(struct wcn_data *d)
++{
++	return ktime_ms_delta(ktime_get(), d->t0);
++}
++
++static irqreturn_t wcn_count_irq(int irq, void *cnt)
++{
++	atomic_inc(cnt);
++	return IRQ_HANDLED;
++}
++
++static void wcn_data_irqs(struct wcn_dev *wd)
++{
++	struct wcn_data *d = wd->data;
++	int ret;
++
++	if (!gpio_irqs)
++		return;
++	if (wd->rx_gpio) {
++		d->rx_irq = gpiod_to_irq(wd->rx_gpio);
++		ret = d->rx_irq > 0 ? devm_request_irq(wd->dev, d->rx_irq, wcn_count_irq,
++						       IRQF_TRIGGER_RISING, "wcn-rx-gpio32",
++						       &d->rx_irqs) : d->rx_irq;
++		dev_info(wd->dev, "datachan: gpio32 (rx) irq %d counter: %d\n", d->rx_irq, ret);
++	}
++	if (wd->pub_gpio) {
++		d->pub_irq = gpiod_to_irq(wd->pub_gpio);
++		ret = d->pub_irq > 0 ? devm_request_irq(wd->dev, d->pub_irq, wcn_count_irq,
++							IRQF_TRIGGER_RISING, "wcn-pub-gpio94",
++							&d->pub_irqs) : d->pub_irq;
++		dev_info(wd->dev, "datachan: gpio94 (pub) irq %d counter: %d\n", d->pub_irq, ret);
++	}
++}
++
++/* CCCR/FBR + AON mailbox snapshot (CMD52 only, read-only) */
++static void wcn_data_dump(struct wcn_dev *wd, const char *tag)
++{
++	static const struct { u16 reg; const char *name; } regs[] = {
++		{ 0x02, "IOE" }, { 0x03, "IOR" }, { 0x04, "IEN" }, { 0x05, "INT" },
++		{ 0x07, "BUSIF" }, { 0x08, "CAP" }, { 0x110, "F1BLK_L" }, { 0x111, "F1BLK_H" },
++		{ WCN_FBR_DEINT_EN, "DEINT_EN(1ca)" }, { WCN_REG_CP_SLP_CTL, "CP_SLP_CTL(1a2)" },
++		{ WCN_REG_PUB_INT_EN0, "PUB_EN0" }, { WCN_REG_PUB_INT_STS0, "PUB_STS0" },
++		{ WCN_REG_BTWF_SLP_STS, "BTWF_SLP(148)" }, { WCN_CP_PMU_STATUS, "PMU(140)" },
++		{ WCN_CP_BUS_HREADY, "HREADY(144)" },
++	};
++	struct wcn_data *d = wd->data;
++	char line[320];
++	int i, n = 0;
++	u8 v;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		if (wcn_aon_readb(wd, regs[i].reg, &v))
++			n += scnprintf(line + n, sizeof(line) - n, " %s=ERR", regs[i].name);
++		else
++			n += scnprintf(line + n, sizeof(line) - n, " %s=%02x", regs[i].name, v);
++	}
++	dev_info(wd->dev, "datachan %s @%lld ms:%s | gpio32(rx)=%d gpio94(pub)=%d | edges rx %d pub %d\n",
++		 tag, wcn_ms(d), line, wcn_lvl(wd->rx_gpio), wcn_lvl(wd->pub_gpio),
++		 atomic_read(&d->rx_irqs), atomic_read(&d->pub_irqs));
++}
++
++/* BTWF_SLP_STS[7:4] "asleep" values (slp_mgr.c:78-85, sc2355/umw2652_glb.h) */
++static bool wcn_slp_asleep(u8 s)
++{
++	s &= 0xf0;
++	return s == 0x00 || s == 0x30 || s == 0x10 || s == 0x20 || s == 0x40;
++}
++
++/* ap_wakeup_cp() + slp_mgr_wakeup() polling (sleep/slp_mgr.c:60) */
++static void wcn_data_cp_wakeup(struct wcn_dev *wd)
++{
++	u8 ctl = 0xee, before = 0xee, sts = 0xee;
++	ktime_t end;
++	int ret;
++
++	wcn_aon_readb(wd, WCN_REG_CP_SLP_CTL, &ctl);
++	wcn_aon_readb(wd, WCN_REG_BTWF_SLP_STS, &before);
++	if (!cp_wakeup) {
++		dev_info(wd->dev, "datachan: cp_wakeup=0: CP_SLP_CTL 0x%02x, BTWF_SLP_STS 0x%02x (%s)\n",
++			 ctl, before, wcn_slp_asleep(before) ? "ASLEEP" : "awake");
++		return;
++	}
++	ret = wcn_aon_writeb(wd, WCN_REG_CP_SLP_CTL, 0);
++	end = ktime_add_ms(ktime_get(), 5);
++	do {
++		if (wcn_aon_readb(wd, WCN_REG_BTWF_SLP_STS, &sts) || !wcn_slp_asleep(sts))
++			break;
++		usleep_range(40, 80);
++	} while (ktime_before(ktime_get(), end));
++	dev_info(wd->dev, "datachan: cp wakeup: CP_SLP_CTL was 0x%02x, wrote 0 (ret %d); BTWF_SLP_STS 0x%02x -> 0x%02x (%s)\n",
++		 ctl, ret, before, sts, wcn_slp_asleep(sts) ? "STILL ASLEEP" : "awake");
++}
++
++/* ---- tx: [puh type0/sub=chn][payload, 4-aligned][eof puh], padded to 840 */
++
++static u32 wcn_puh(unsigned int type, unsigned int sub, unsigned int len, bool eof)
++{
++	return FIELD_PREP(WCN_PUH_TYPE, type) | FIELD_PREP(WCN_PUH_SUBTYPE, sub) |
++	       FIELD_PREP(WCN_PUH_LEN, len) | (eof ? WCN_PUH_EOF : 0);
++}
++
++static int wcn_data_tx_at(struct wcn_dev *wd, const char *cmd)
++{
++	struct wcn_data *d = wd->data;
++	unsigned int len = strlen(cmd), used;
++	int ret;
++
++	memset(wd->buf, 0, WCN_BLK_SIZE * 2);
++	put_unaligned_le32(wcn_puh(0, WCN_CHN_AT_TX, len, false), wd->buf);
++	memcpy(wd->buf + 4, cmd, len);
++	used = 4 + WCN_ALIGN_4(len);
++	put_unaligned_le32(wcn_puh(0, 0, 0, true), wd->buf + used);	/* eof_buf */
++	used += 4;
++	ret = wcn_pt_write(wd, wd->buf, WCN_ALIGN_BLK(used));
++	dev_info(wd->dev, "datachan @%lld ms: tx chn %d len %u (%u bytes on the wire): %*pE -> %d | gpio32=%d\n",
++		 wcn_ms(d), WCN_CHN_AT_TX, len, WCN_ALIGN_BLK(used), (int)len, cmd, ret,
++		 wcn_lvl(wd->rx_gpio));
++	return ret;
++}
++
++/* ---- rx -------------------------------------------------------------- */
++
++static const char *wcn_chn_name(unsigned int chn)
++{
++	switch (chn) {
++	case WCN_CHN_LOOPCHECK_RX: return "loopcheck";
++	case WCN_CHN_AT_RX: return "atcmd";
++	case WCN_CHN_ASSERT_RX: return "ASSERT";
++	case WCN_CHN_RING_RX: return "log";
++	case 17: case 18: return "bt";
++	case 22: case 23: case 24: return "wifi";
++	default: return "other";
++	}
++}
++
++/*
++ * One packet at p (at most room bytes). Returns the bytes it takes
++ * (4 + aligned len), 0 = eof / stop. Mirrors sdiohal_rx_buf_parser() and
++ * sdiohal_rx_list_parser() (sdio/sdiohal_rx.c:95/:157).
++ */
++static unsigned int wcn_rx_pkt(struct wcn_dev *wd, const u8 *p, unsigned int room,
++			       const char *where)
++{
++	struct wcn_data *d = wd->data;
++	u32 h;
++	unsigned int type, sub, len, chn;
++
++	if (room < 4)
++		return 0;
++	h = get_unaligned_le32(p);
++	type = FIELD_GET(WCN_PUH_TYPE, h);
++	sub = FIELD_GET(WCN_PUH_SUBTYPE, h);
++	len = FIELD_GET(WCN_PUH_LEN, h);
++	chn = sub + WCN_CHN_TX_NUM;
++	if (h & WCN_PUH_EOF)
++		return 0;
++	if (type == 0xf)		/* vendor skips type 0xF */
++		return 4 + WCN_ALIGN_4(len);
++	if (h & WCN_PUH_CSUM)
++		len += 2;
++	if (!len || chn >= WCN_CHN_NUM || 4 + len > room) {
++		d->bad++;
++		dev_warn(wd->dev, "datachan rx %s: bad puh 0x%08x (type %u sub %u len %u, room %u)\n",
++			 where, h, type, sub, len, room);
++		return 0;
++	}
++	d->pkts++;
++	d->chn_pkts[chn]++;
++	if (chn == WCN_CHN_LOOPCHECK_RX)
++		d->got_loop = true;
++	if (chn == WCN_CHN_AT_RX)
++		d->got_at = true;
++	if (d->pkt_logs++ < WCN_MAX_PKT_LOGS || chn == WCN_CHN_LOOPCHECK_RX ||
++	    chn == WCN_CHN_AT_RX || chn == WCN_CHN_ASSERT_RX)
++		dev_info(wd->dev, "datachan @%lld ms rx %s: type %u chn %u (%s) len %u: %*pE\n",
++			 wcn_ms(d), where, type, chn, wcn_chn_name(chn), len,
++			 (int)min(len, 120u), p + 4);
++	return 4 + WCN_ALIGN_4(len);
++}
++
++/* vendor ADMA layout: one CMD53 of pac*1680 + 840; returns next pac count */
++static int wcn_rx_adma(struct wcn_dev *wd)
++{
++	struct wcn_data *d = wd->data;
++	unsigned int pac = clamp(d->pac_num, 1u, (unsigned int)WCN_MAX_RX_PAC);
++	unsigned int len = pac * WCN_MAX_PAC_SIZE + WCN_DTBS_SIZE, i, before = d->pkts;
++	const u8 *dt;
++	u32 valid, next;
++	char where[16];
++	int ret;
++
++	d->reads++;
++	ret = wcn_pt_read(wd, wd->rxbuf, len);
++	if (ret) {
++		d->read_errs++;
++		d->pac_num = 1;
++		dev_err(wd->dev, "datachan @%lld ms rx#%u adma read %u (pac %u) failed: %d\n",
++			wcn_ms(d), d->reads, len, pac, ret);
++		return ret;
++	}
++	dt = wd->rxbuf + pac * WCN_MAX_PAC_SIZE;
++	valid = get_unaligned_le32(dt + WCN_DTBS_SIZE - 8);
++	next = get_unaligned_le32(dt + WCN_DTBS_SIZE - 4);
++	dev_info(wd->dev, "datachan @%lld ms rx#%u adma read %u (pac %u): valid %u next %u | slot0 %*ph | sdma-trailer@1672 %*ph | dtbs tail %*ph | gpio32=%d\n",
++		 wcn_ms(d), d->reads, len, pac, valid, next, 16, wd->rxbuf,
++		 8, wd->rxbuf + WCN_MAX_PAC_SIZE - 8, 16, dt + WCN_DTBS_SIZE - 16,
++		 wcn_lvl(wd->rx_gpio));
++	for (i = 0; i < pac; i++) {
++		snprintf(where, sizeof(where), "adma[%u]", i);
++		wcn_rx_pkt(wd, wd->rxbuf + i * WCN_MAX_PAC_SIZE, WCN_MAX_PAC_SIZE, where);
++	}
++	if (d->pkts == before)
++		d->empty_reads++;
++	if (next > 4 * WCN_MAX_RX_PAC) {
++		dev_warn(wd->dev, "datachan: adma next %u is not a packet count -> CP2 may use the SDMA layout (try unisoc_wcn.rx_adma=0)\n",
++			 next);
++		next = 0;
++	}
++	d->pac_num = next ? min_t(u32, next, WCN_MAX_RX_PAC) : 1;
++	return next;
++}
++
++/* old SDMA layout (sdiohal_rx.c:303-327): read dtbs bytes, trailer at the end */
++static int wcn_rx_sdma(struct wcn_dev *wd)
++{
++	struct wcn_data *d = wd->data;
++	unsigned int len = d->dtbs, valid, next, pos = 0, n, off, before = d->pkts;
++	int ret;
++
++	d->reads++;
++	ret = wcn_pt_read(wd, wd->rxbuf, len);
++	if (ret) {
++		d->read_errs++;
++		d->dtbs = WCN_MAX_PAC_SIZE;
++		dev_err(wd->dev, "datachan @%lld ms rx#%u sdma read %u failed: %d\n",
++			wcn_ms(d), d->reads, len, ret);
++		return ret;
++	}
++	next = get_unaligned_le32(wd->rxbuf + len - 4);
++	valid = get_unaligned_le32(wd->rxbuf + len - 8);
++	dev_info(wd->dev, "datachan @%lld ms rx#%u sdma read %u: valid %u next %u | head %*ph | gpio32=%d\n",
++		 wcn_ms(d), d->reads, len, valid, next, 16, wd->rxbuf, wcn_lvl(wd->rx_gpio));
++	while (pos < min(valid, len - 8)) {
++		n = wcn_rx_pkt(wd, wd->rxbuf + pos, len - 8 - pos, "sdma");
++		if (!n)
++			break;
++		pos += n;
++	}
++	if (d->pkts == before)
++		d->empty_reads++;
++	if (!next) {
++		d->dtbs = WCN_MAX_PAC_SIZE;
++	} else {	/* sdiohal_rx_adapt_set_dtbs() */
++		off = (next >> 10) + 1;
++		d->dtbs = min_t(unsigned int, WCN_ALIGN_BLK(next + 8 * off + 64), WCN_RX_RECVBUF_LEN);
++	}
++	return next;
++}
++
++/* one rx "irq": read until CP2 says nothing more follows (rx thread read_again) */
++static void wcn_rx_drain(struct wcn_dev *wd)
++{
++	int i;
++
++	for (i = 0; i < 16 && wd->data->reads < WCN_MAX_READS; i++)
++		if ((rx_adma ? wcn_rx_adma(wd) : wcn_rx_sdma(wd)) <= 0)
++			break;
++}
++
++/* poll gpio 32 (+ pub int) for up to ms, draining while it is high */
++static void wcn_data_wait(struct wcn_dev *wd, const char *what, unsigned int ms,
++			  const bool *flag)
++{
++	struct wcn_data *d = wd->data;
++	ktime_t t0 = ktime_get(), end = ktime_add_ms(t0, ms);
++	unsigned int high_empty = 0, before;
++	int lvl;
++
++	while (ktime_before(ktime_get(), end) && !(flag && *flag) &&
++	       d->reads < WCN_MAX_READS) {
++		wcn_pub_int_poll(wd);
++		lvl = wcn_lvl(wd->rx_gpio);
++		if (lvl != d->last_rx_lvl) {
++			dev_info(wd->dev, "datachan %s: gpio32 %d -> %d at +%lld ms (rising edges %d)\n",
++				 what, d->last_rx_lvl, lvl, ktime_ms_delta(ktime_get(), t0),
++				 atomic_read(&d->rx_irqs));
++			if (lvl == 1)
++				d->rx_rises_seen++;
++			d->last_rx_lvl = lvl;
++		}
++		if (lvl == 1 && !d->gpio_stuck) {
++			before = d->pkts;
++			wcn_rx_drain(wd);
++			if (d->pkts == before && ++high_empty >= 3) {
++				dev_warn(wd->dev, "datachan %s: gpio32 high but 3 drains gave no packet -> stop reading on it (stuck/inverted, or wrong rx layout)\n",
++					 what);
++				d->gpio_stuck = true;
++			}
++			continue;
++		}
++		usleep_range(1000, 2000);
++	}
++	dev_info(wd->dev, "datachan %s: %s after %lld ms (reads %u, packets %u, gpio32 %d)\n",
++		 what, flag ? (*flag ? "GOT REPLY" : "no reply") : "drain done",
++		 ktime_ms_delta(ktime_get(), t0), d->reads, d->pkts, wcn_lvl(wd->rx_gpio));
++}
++
++/* after a tx: gpio-driven wait, or a single blind read when there is no gpio */
++static void wcn_data_reply(struct wcn_dev *wd, const char *what, const bool *flag)
++{
++	if (wd->rx_gpio && !wd->data->gpio_stuck) {
++		wcn_data_wait(wd, what, rx_wait_ms, flag);
++		return;
++	}
++	msleep(200);
++	dev_info(wd->dev, "datachan %s: no usable gpio32 -> one blind read\n", what);
++	wcn_rx_drain(wd);
++}
++
++void wcn_data_check(struct wcn_dev *wd)
++{
++	struct wcn_data *d;
++	char cmd[64];
++	u64 now;
++	u8 v;
++	int i;
++
++	d = devm_kzalloc(wd->dev, sizeof(*d), GFP_KERNEL);
++	if (!d)
++		return;
++	wd->data = d;
++	d->t0 = ktime_get();
++	d->pac_num = 1;
++	d->dtbs = WCN_MAX_PAC_SIZE;
++	atomic_set(&d->rx_irqs, 0);
++	atomic_set(&d->pub_irqs, 0);
++	d->base_rx_lvl = d->last_rx_lvl = wcn_lvl(wd->rx_gpio);
++	d->base_pub_lvl = wcn_lvl(wd->pub_gpio);
++	dev_info(wd->dev, "datachan: rx layout %s, rx gpio32 %s (level %d), pub gpio94 %s (level %d), cp_wakeup %d get_ver %d blind_rx %d cccr_ien %d\n",
++		 rx_adma ? "ADMA (vendor adma-rx)" : "SDMA (old)",
++		 wd->rx_gpio ? "yes" : "NO (add wcn@1 to the DT)", d->base_rx_lvl,
++		 wd->pub_gpio ? "yes" : "no", d->base_pub_lvl, cp_wakeup, get_ver, blind_rx,
++		 cccr_ien);
++	wcn_data_irqs(wd);
++	if (cccr_ien && !wcn_aon_readb(wd, 0x04, &v)) {
++		wcn_aon_writeb(wd, 0x04, v | 0x03);
++		dev_info(wd->dev, "datachan: CCCR IEN 0x%02x -> 0x%02x (observe only, no host sdio irq)\n",
++			 v, v | 0x03);
++	}
++	wcn_data_dump(wd, "after boot");
++
++	/* 1. whatever CP2 queued while booting (vendor gets a 1 KiB log right away) */
++	wcn_data_cp_wakeup(wd);
++	if (wd->rx_gpio)
++		wcn_data_wait(wd, "boot-drain", 300, NULL);
++
++	/* 2. vendor's first AT command (wcn_firmware_init() -> wcn_get_sw_ver()) */
++	if (get_ver) {
++		wcn_data_cp_wakeup(wd);
++		if (!wcn_data_tx_at(wd, "at+spatgetcp2info\r\n"))
++			wcn_data_reply(wd, "at+spatgetcp2info", &d->got_at);
++		wcn_data_dump(wd, "after AT");
++	}
++
++	/* 3. loopcheck (platform/loopcheck.c:134) */
++	now = local_clock();
++	snprintf(cmd, sizeof(cmd), "at+loopcheck=%llu,%llu\r\n",
++		 div_u64(now, NSEC_PER_MSEC), div_u64(wd->boot_ns, NSEC_PER_MSEC));
++	wcn_data_cp_wakeup(wd);
++	if (!wcn_data_tx_at(wd, cmd))
++		wcn_data_reply(wd, "loopcheck", &d->got_loop);
++
++	/* 4. nothing at all -> one blind read, so the log shows what the FIFO gives */
++	if (!d->pkts && blind_rx && wd->rx_gpio && !d->gpio_stuck) {
++		dev_info(wd->dev, "datachan: nothing received -> one blind %s read\n",
++			 rx_adma ? "adma" : "sdma");
++		wcn_rx_drain(wd);
++	}
++	wcn_data_dump(wd, "end");
++
++	dev_info(wd->dev, "datachan summary: layout %s | gpio32 base %d, polled rises %u, edge irqs %d | gpio94 edge irqs %d | reads %u (err %u, empty %u) | packets %u (bad %u)\n",
++		 rx_adma ? "adma" : "sdma", d->base_rx_lvl, d->rx_rises_seen,
++		 atomic_read(&d->rx_irqs), atomic_read(&d->pub_irqs), d->reads,
++		 d->read_errs, d->empty_reads, d->pkts, d->bad);
++	for (i = WCN_CHN_TX_NUM; i < WCN_CHN_NUM; i++)
++		if (d->chn_pkts[i])
++			dev_info(wd->dev, "datachan summary: chn %d (%s): %u packets\n", i,
++				 wcn_chn_name(i), d->chn_pkts[i]);
++
++	if (d->got_loop)
++		dev_info(wd->dev, "loopcheck OK - CP2 is alive (data channel works, layout %s)\n",
++			 rx_adma ? "adma" : "sdma");
++	else if (d->got_at)
++		dev_err(wd->dev, "datachan VERDICT B: AT reply on chn 13 but no loopcheck ack - data channel works; check the loopcheck payload/timing\n");
++	else if (d->pkts)
++		dev_err(wd->dev, "datachan VERDICT C: packets arrive (see chn list) but no AT/loopcheck reply - CP2 got our tx wrong or is busy (assert on chn 14?)\n");
++	else if (d->read_errs)
++		dev_err(wd->dev, "datachan VERDICT D: CMD53 reads fail - host side (sdhci-sprd, block 840 multi-block read) or wrong read size for the layout\n");
++	else if (d->rx_rises_seen || atomic_read(&d->rx_irqs))
++		dev_err(wd->dev, "datachan VERDICT E: CP2 raised gpio32 but reads parsed nothing - rx layout mismatch: retry with unisoc_wcn.rx_adma=%d\n",
++			 !rx_adma);
++	else if (wd->rx_gpio && d->base_rx_lvl == 1)
++		dev_err(wd->dev, "datachan VERDICT F: gpio32 high from the start, never a packet - polarity/pinmux of ap_gpio 32, or CP2 uses another irq pin\n");
++	else if (wd->rx_gpio)
++		dev_err(wd->dev, "datachan VERDICT G: gpio32 never moved - CP2 did not answer: tx not taken (check CCCR INT/IOR in dumps, sleep state), or irq on another pin; try unisoc_wcn.cccr_ien=1\n");
++	else
++		dev_err(wd->dev, "datachan VERDICT H: no rx gpio in the DT and the blind read gave nothing - add the wcn@1 node (dt-snippet.dtsi)\n");
++}

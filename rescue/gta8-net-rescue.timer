@@ -1,0 +1,8 @@
+[Unit]
+Description=Check reachability every minute (gta8)
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1min
+AccuracySec=10s
+[Install]
+WantedBy=timers.target

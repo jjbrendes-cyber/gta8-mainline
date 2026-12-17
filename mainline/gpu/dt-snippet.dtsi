@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Galaxy Tab A8 (UMS512) Mali-G52 for mainline panfrost - append to ums512-gta8-test.dts.
+ * Needs <dt-bindings/interrupt-controller/arm-gic.h> (ums512.dtsi already includes it).
+ *
+ * Nothing in mainline ums512.dtsi sits at 0x60000000 (only gpu_apb_regs 0x60100000 and
+ * gpu_dvfs_apb_regs 0x60110000), so reg 0x60000000 size 0x100000 is free... but note the
+ * vendor reg size 0x100000 OVERLAPS those two syscons. panfrost only uses the first
+ * 0x4000 (Bifrost register space), so we map 0x4000 to avoid an overlapping resource.
+ *
+ * Why a fixed-clock: the real gpu_clk (sprd,ums512-gpu-clk) lives in gpu_apb_regs
+ * (0x60100000) which is INSIDE the GPU_TOP power domain. Its probe / clk_summary /
+ * clk_disable_unused touch those registers; with the domain off that is an SError
+ * (seen before). Also its gates have flags 0, so without clk_ignore_unused they'd be
+ * shut at late_initcall because panfrost holds only one clock. So: keep &gpu_clk
+ * DISABLED (as the test DT already does); the gta8-gpu shim opens the gates and sets
+ * the mux to 384 MHz; panfrost gets a dummy fixed 384 MHz clock (used only for
+ * reporting/devfreq, which stays off because there is no OPP table here).
+ * No mali-supply: vddgpu (SC2730 DCDC_GPU) is always-on and we run no PMIC regulator
+ * driver; panfrost falls back to the dummy regulator (one warning) and skips devfreq.
+ * No dma-coherent: vendor system-coherency = 31 (COHERENCY_NONE).
+ */
+
+/ {
+	gpu_core_fixed: gpu-core-fixed-clk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <384000000>;
+		clock-output-names = "gta8-gpu-core-fixed";
+	};
+
+	/* must probe before panfrost: driver registers at arch_initcall */
+	gta8-gpu-power {
+		compatible = "samsung,gta8-gpu-power";
+		status = "okay";
+	};
+};
+
+&soc {
+	gpu: gpu@60000000 {
+		compatible = "arm,mali-bifrost";
+		reg = <0 0x60000000 0 0x4000>;
+		/* one GIC line (SPI 60, level high) shared by all three, panfrost uses IRQF_SHARED */
+		interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "job", "mmu", "gpu";	/* lowercase: matched with strcmp */
+		clocks = <&gpu_core_fixed>;
+		status = "okay";
+	};
+};
+
+/* keep the real GPU clock provider off (domain-off SError, see above) */
+&gpu_clk {
+	status = "disabled";
+};

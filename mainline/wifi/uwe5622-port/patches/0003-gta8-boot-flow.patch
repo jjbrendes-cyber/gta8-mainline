@@ -1,0 +1,179 @@
+uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config, mem_pd before ready, ext data irq, device_initcall
+
+--- a/unisocwcn/platform/wcn_boot.c
++++ b/unisocwcn/platform/wcn_boot.c
+@@ -55,6 +55,9 @@
+ #include "wcn_procfs.h"
+ #include "mdbg_type.h"
+ #include "wcn_glb_reg.h"
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++#include "gta8_board.h"
++#endif
+ #include "wcn_glb.h"
+ 
+ #if defined(CONFIG_STACKPROTECTOR) && defined(CONFIG_STACKPROTECTOR_PER_TASK)
+@@ -1041,6 +1044,10 @@
+ #ifdef CONFIG_AW_BOARD
+ 	marlin_dev->is_btwf_in_sysfs = 1;
+ #endif
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++	/* built in: wcnmodem.bin is in the (async unpacked) initramfs */
++	gta8_wcn_wait_rootfs();
++#endif
+ 
+ #ifdef CONFIG_WCN_DOWNLOAD_FIRMWARE_FROM_HEX
+ 
+@@ -1798,6 +1805,10 @@
+ #endif
+ #else
+ 	marlin_dev->int_ap = 0;
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++	/* vendor m2-to-ap-irq-gpios (ap_gpio 94): CP2 pub int (mem_pd etc.) */
++	marlin_dev->int_ap = gta8_wcn_get_gpiod("m2-to-ap-irq", "wcn-pub-int");
++#endif
+ #endif
+ 
+ #ifdef CONFIG_WCN_PARSE_DTS
+@@ -2162,7 +2173,7 @@
+ 	//complete(&marlin_dev->download_done);
+ }
+ 
+-#ifdef CONFIG_WCN_SDIO
++#if defined(CONFIG_WCN_SDIO) && !defined(CONFIG_GTA8_WIFI_DEVICE_UWE5622)
+ static void marlin_send_sdio_config_to_cp_vendor(void)
+ {
+ 	union wcn_sdiohal_config sdio_cfg = {0};
+@@ -2412,7 +2423,26 @@
+ 				return ret;
+ 			}
+ #endif
+-#ifdef CONFIG_WCN_SDIO
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++			/*
++			 * Samsung/Unisoc phone firmware: sync struct is 28
++			 * bytes (tsx_dac_data is a u16 at 0x18, no sdio_config
++			 * word at 0x1c). Do what the vendor host does: write
++			 * tsx_dac (0xffff = no TSX cali file, as in the vendor
++			 * log) and no sdio_config.
++			 */
++			{
++				u16 tsx_dac = 0xffff;
++
++				ret = sprdwcn_bus_direct_write(SYNC_ADDR +
++						cali_data_offset, &tsx_dac, 2);
++				if (ret < 0) {
++					WCN_ERR("write tsx dac error:%d\n", ret);
++					return ret;
++				}
++				WCN_INFO("gta8: tsx_dac 0xffff written, no sdio_config\n");
++			}
++#elif defined(CONFIG_WCN_SDIO)
+ 			/*write sdio config to cp*/
+ 			ret = marlin_send_sdio_config_to_cp();
+ 			if (ret < 0) {
+@@ -2681,7 +2711,11 @@
+ #endif
+ 		else
+ 			msleep(20);
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++		if (i > 100)	/* vendor waits up to ~10 s, we 2 s */
++#else
+ 		if (i > 10)
++#endif
+ 			return -1;
+ 	} while (i);
+ 
+@@ -3260,8 +3294,24 @@
+ 
+ 	if (btwifi_download_firmware() == 0 &&
+ 		marlin_start_run() == 0) {
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++		gta8_wcn_cp2_released();	/* arms the reboot notifier */
++#endif
+ 		check_cp_clock_mode();
+ 		marlin_write_cali_data();
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++		/*
++		 * Samsung firmware (vendor pre_btwifi_download_sdio()): CP2
++		 * raises MEM_SAVE_BIN and spins in while(1) until the host has
++		 * saved the Wi-Fi/BT RAM and sent SAVE_CP_MEM, and only then
++		 * reports SYNC_ALL_FINISHED. So mem_pd first, then ready.
++		 */
++		mem_pd_save_bin();
++		if (check_cp_ready() != 0) {
++			sprdwcn_bus_set_carddump_status(true);
++			return;
++		}
++#else
+ 		/* check_cp_ready must be in front of mem_pd_save_bin,
+ 		 * save bin task is scheduled after verify.
+ 		 */
+@@ -3272,6 +3322,7 @@
+ #ifdef CONFIG_MEM_PD
+ 		mem_pd_save_bin();
+ #endif
++#endif
+ #ifdef CONFIG_CPLOG_DEBUG
+ 		wcn_debug_init();
+ #endif
+@@ -3412,6 +3463,10 @@
+ 	chip_reset_release(1);
+ 	marlin_analog_power_enable(true);
+ 	wifipa_enable(1);
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++	/* SC2730 rails + bound bits (replaces the regulator no-ops above) */
++	gta8_wcn_pmic_power(true);
++#endif
+ 	sprdwcn_bus_driver_register();
+ 
+ 
+@@ -3448,6 +3503,9 @@
+ 	marlin_chip_en(false, false);
+ 	marlin_digital_power_enable(false);
+ 	marlin_analog_power_enable(false);
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++	gta8_wcn_pmic_power(false);	/* only with gta8_pmic_off=1 */
++#endif
+ 	chip_reset_release(0);
+ 	marlin_dev->wifi_need_download_ini_flag = 0;
+ 	marlin_dev->power_state = 0;
+@@ -4388,7 +4446,8 @@
+ #endif
+ 	return platform_driver_register(&marlin_driver);
+ }
+-#ifdef CONFIG_WCN_BSP_DRIVER_BUILDIN
++#if defined(CONFIG_WCN_BSP_DRIVER_BUILDIN) && \
++	!defined(CONFIG_GTA8_WIFI_DEVICE_UWE5622)
+ late_initcall(marlin_init);
+ #else
+ module_init(marlin_init);
+--- a/unisocwcn/sdio/sdiohal_main.c
++++ b/unisocwcn/sdio/sdiohal_main.c
+@@ -40,6 +40,9 @@
+ #include "bus_common.h"
+ #include "sdiohal.h"
+ #include "wcn_glb.h"
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++#include "gta8_board.h"
++#endif
+ 
+ #ifdef CONFIG_HISI_BOARD
+ #include "mach/hardware.h"
+@@ -1406,6 +1409,17 @@
+ 	#else /* else of CONFIG_WCN_PARSE_DTS */
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+ 		p_data->gpio_num = NULL;
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++	/* vendor: m2-wakeup-ap-gpios (ap_gpio 32) is the SDIO data irq */
++	if (p_data->irq_type == SDIOHAL_RX_EXTERNAL_IRQ) {
++		p_data->gpio_num = gta8_wcn_get_gpiod("m2-wakeup-ap",
++						      "sdiohal-ext-irq");
++		if (!p_data->gpio_num) {
++			sdiohal_err("gta8: no m2-wakeup-ap gpio, rx polling\n");
++			p_data->irq_type = SDIOHAL_RX_POLLING;
++		}
++	}
++#endif
+ #else
+ 		p_data->gpio_num = 0;
+ #endif

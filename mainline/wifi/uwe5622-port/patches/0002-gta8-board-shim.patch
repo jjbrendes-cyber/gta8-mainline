@@ -1,0 +1,265 @@
+uwe5622: gta8_board.c shim: SC2730 WCN rails, pub-int/data GPIOs from DT, wait for initramfs
+
+--- a/unisocwcn/include/gta8_board.h
++++ b/unisocwcn/include/gta8_board.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Samsung Galaxy Tab A8 (Unisoc UMS512 + marlin3 lite on sdio1) board shim
++ * for the uwe5622 driver. See platform/gta8_board.c.
++ */
++#ifndef __GTA8_BOARD_H__
++#define __GTA8_BOARD_H__
++
++#include <linux/types.h>
++
++struct gpio_desc;
++
++/*
++ * Input GPIO "<con_id>-gpios" from the first DT node that has it (the wcn@1
++ * child of &sdio1 in wifi/dt-snippet.dtsi). NULL if absent or busy.
++ */
++struct gpio_desc *gta8_wcn_get_gpiod(const char *con_id, const char *label);
++
++/* SC2730 WCN rails + XTAL "bound" bits (vendor chip_power_on() PMIC half). */
++void gta8_wcn_pmic_power(bool on);
++
++/*
++ * CP2 was released (marlin_start_run() ok): from now on a reboot notifier
++ * puts CP2 back in reset and switches the WCN rails off before restart.
++ */
++void gta8_wcn_cp2_released(void);
++
++/* Firmware lives in the initramfs: wait until it is unpacked. */
++void gta8_wcn_wait_rootfs(void);
++
++#endif
+--- a/unisocwcn/platform/gta8_board.c
++++ b/unisocwcn/platform/gta8_board.c
+@@ -0,0 +1,226 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Samsung Galaxy Tab A8 (SM-X200, Unisoc UMS512) board shim for uwe5622.
++ *
++ * The WCN chip (marlin3 lite AB, chipid 0x2355b001) sits on sdio1. Mainline
++ * does CHIP_EN/RST_N + enumeration with mmc-pwrseq-simple (gpio 143/95, see
++ * gta8-port wifi/dt-snippet.dtsi), so the Allwinner "dummy chip_en" path of
++ * uwe5622 is reused. What the Allwinner boards do not need and this board
++ * does:
++ *  - the SC2730 PMIC rails of the chip (vddwcn 1.2 V analog, vddkpled 2.8 V
++ *    rfcustom, vddwifipa 3.3 V) and the "bound" bits that tie them and the
++ *    26 MHz buffer to the chip's WB request line. Same sequence as our
++ *    unisoc-wcn step 2b (= PMIC half of vendor chip_power_on()). Without it
++ *    CP2 stalls as soon as it starts its PLL/RF (test 59).
++ *  - the two status GPIOs from the vendor DT: m2-to-ap-irq (ap_gpio 94, CP2
++ *    "pub int": mem_pd / sleep / wifi+bt open) and m2-wakeup-ap (ap_gpio 32,
++ *    SDIO rx data irq).
++ *
++ * Bootargs (built in: prefix "uwe5622_bsp_sdio."):
++ *	gta8_pmic=0      do not touch the PMIC (only log the registers)
++ *	gta8_pmic_off=1  also switch the rails off in chip_power_off()
++ */
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/gpio/consumer.h>
++#include <linux/initrd.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/property.h>
++#include <linux/reboot.h>
++#include <linux/regmap.h>
++#include <linux/spi/spi.h>
++
++#include <wcn_bus.h>
++#include "gta8_board.h"
++
++#define GTA8_CP_RESET_REG	0x40088288	/* CP_RESET_REG_M3_M3L, bit0 = hold */
++
++#define GTA8_TAG "WCN gta8: "
++
++static bool gta8_pmic = true;
++module_param(gta8_pmic, bool, 0444);
++MODULE_PARM_DESC(gta8_pmic, "switch the SC2730 WCN rails/bound bits on at chip power on (0 = only log)");
++
++static bool gta8_pmic_off;
++module_param(gta8_pmic_off, bool, 0644);
++MODULE_PARM_DESC(gta8_pmic_off, "also switch the WCN rails off at chip power off");
++
++/* SC2730 (ADI regmap of the mainline "sprd,sc2730" spi device) */
++#define SC2730_PWR_WR_PROT		0x1bd0
++#define SC2730_WR_UNLOCK		0x6e7f
++#define SC2730_VDDWCN_PD		0x191c	/* bit0 */
++#define SC2730_VDDWCN_VOL		0x1920	/* [5:0], 900 mV + 15 mV * n */
++#define SC2730_VDDWCN_1V2		20
++#define SC2730_VDDWIFIPA_PD		0x19d0	/* bit0 */
++#define SC2730_VDDWIFIPA_VOL		0x19d4	/* [7:0], 1200 mV + 10 mV * n */
++#define SC2730_VDDWIFIPA_3V3		210
++#define SC2730_VDDKPLED			0x1b8c	/* PD bit15, VOL [14:7] */
++#define SC2730_VDDKPLED_PD		BIT(15)
++#define SC2730_VDDKPLED_VOL		GENMASK(14, 7)
++#define SC2730_VDDKPLED_2V8		160
++#define SC2730_AVDD12_PARENT_BOUND_CHIP	0x1a4c	/* 0x01: 0 = unbound */
++#define SC2730_AVDD12_BOUND_WBREQ	0x1ac8	/* 0x1000: set = bound */
++#define SC2730_AVDD33_BOUND_WBREQ	0x1acc	/* 0x04: set = bound */
++
++struct gpio_desc *gta8_wcn_get_gpiod(const char *con_id, const char *label)
++{
++	char prop[48];
++	struct device_node *np;
++	struct gpio_desc *desc;
++
++	snprintf(prop, sizeof(prop), "%s-gpios", con_id);
++	np = of_find_node_with_property(NULL, prop);
++	if (!np) {
++		pr_info(GTA8_TAG "no DT node with %s\n", prop);
++		return NULL;
++	}
++	desc = fwnode_gpiod_get_index(of_fwnode_handle(np), con_id, 0,
++				      GPIOD_IN, label);
++	of_node_put(np);
++	if (IS_ERR(desc)) {
++		pr_err(GTA8_TAG "%s: %ld\n", prop, PTR_ERR(desc));
++		return NULL;
++	}
++	pr_info(GTA8_TAG "%s = gpio %d\n", prop, desc_to_gpio(desc));
++	return desc;
++}
++
++static struct regmap *gta8_find_pmic(void)
++{
++	struct device_node *np;
++	struct device *d;
++	struct regmap *map;
++
++	np = of_find_compatible_node(NULL, NULL, "sprd,sc2730");
++	if (!np) {
++		pr_warn(GTA8_TAG "pmic: no sprd,sc2730 node\n");
++		return NULL;
++	}
++	d = bus_find_device_by_of_node(&spi_bus_type, np);
++	of_node_put(np);
++	if (!d) {
++		pr_warn(GTA8_TAG "pmic: sc2730 spi device not registered\n");
++		return NULL;
++	}
++	map = dev_get_regmap(d, NULL);
++	put_device(d);
++	if (!map)
++		pr_warn(GTA8_TAG "pmic: sc2730 has no regmap\n");
++	return map;
++}
++
++static u32 gta8_rd(struct regmap *m, u32 reg)
++{
++	u32 v = 0xdead;
++
++	regmap_read(m, reg, &v);
++	return v;
++}
++
++static void gta8_pmic_dump(struct regmap *m, const char *when)
++{
++	pr_info(GTA8_TAG "pmic %s: vddwcn pd 0x%x vol 0x%x | wifipa pd 0x%x vol 0x%x | kpled 0x%x | bound 1a4c 0x%x 1ac8 0x%x 1acc 0x%x\n",
++		when, gta8_rd(m, SC2730_VDDWCN_PD), gta8_rd(m, SC2730_VDDWCN_VOL),
++		gta8_rd(m, SC2730_VDDWIFIPA_PD), gta8_rd(m, SC2730_VDDWIFIPA_VOL),
++		gta8_rd(m, SC2730_VDDKPLED),
++		gta8_rd(m, SC2730_AVDD12_PARENT_BOUND_CHIP),
++		gta8_rd(m, SC2730_AVDD12_BOUND_WBREQ),
++		gta8_rd(m, SC2730_AVDD33_BOUND_WBREQ));
++}
++
++/* vendor marlin_shutdown() order; kpled left on (shared) */
++static void gta8_rails_off(struct regmap *m)
++{
++	regmap_write(m, SC2730_PWR_WR_PROT, SC2730_WR_UNLOCK);
++	regmap_update_bits(m, SC2730_AVDD33_BOUND_WBREQ, 0x04, 0x00);
++	regmap_update_bits(m, SC2730_VDDWIFIPA_PD, BIT(0), BIT(0));
++	regmap_update_bits(m, SC2730_AVDD12_BOUND_WBREQ, 0x1000, 0x0);
++	regmap_update_bits(m, SC2730_VDDWCN_PD, BIT(0), BIT(0));
++}
++
++void gta8_wcn_pmic_power(bool on)
++{
++	struct regmap *m = gta8_find_pmic();
++
++	if (!m)
++		return;
++	gta8_pmic_dump(m, on ? "before on" : "before off");
++	if (!gta8_pmic || (!on && !gta8_pmic_off))
++		return;
++
++	regmap_write(m, SC2730_PWR_WR_PROT, SC2730_WR_UNLOCK);
++	if (on) {
++		/* vendor chip_power_on() order (after RST_N high) */
++		regmap_update_bits(m, SC2730_AVDD12_PARENT_BOUND_CHIP, 0x1, 0x0);
++		regmap_update_bits(m, SC2730_VDDWCN_VOL, GENMASK(5, 0),
++				   SC2730_VDDWCN_1V2);
++		regmap_update_bits(m, SC2730_VDDWCN_PD, BIT(0), 0);
++		regmap_update_bits(m, SC2730_AVDD12_BOUND_WBREQ, 0x1000, 0x1000);
++		usleep_range(1000, 2000);
++		regmap_update_bits(m, SC2730_VDDKPLED,
++				   SC2730_VDDKPLED_VOL | SC2730_VDDKPLED_PD,
++				   FIELD_PREP(SC2730_VDDKPLED_VOL,
++					      SC2730_VDDKPLED_2V8));
++		usleep_range(4000, 5000);
++		regmap_update_bits(m, SC2730_VDDWIFIPA_VOL, GENMASK(7, 0),
++				   SC2730_VDDWIFIPA_3V3);
++		regmap_update_bits(m, SC2730_VDDWIFIPA_PD, BIT(0), 0);
++		regmap_update_bits(m, SC2730_AVDD33_BOUND_WBREQ, 0x04, 0x04);
++		usleep_range(5000, 6000);
++	} else {
++		gta8_rails_off(m);
++	}
++	gta8_pmic_dump(m, on ? "after on" : "after off");
++}
++
++/*
++ * Reboot: same as unisoc-wcn wcn_reboot_notify(). After a mainline run that
++ * booted CP2, the next normal (vendor) kernel became unreachable (test 61):
++ * leave the chip as the vendor marlin_shutdown() would - CP2 in reset, wifipa
++ * + wcn rails off, bound bits cleared. Runs on kernel_restart (reboot -f),
++ * before device shutdown, so the SDIO path still works; marlin_shutdown()
++ * afterwards only calls no-ops on this board. Not on a watchdog reset.
++ */
++static bool gta8_cp2_running;
++
++static int gta8_reboot_notify(struct notifier_block *nb, unsigned long action,
++			      void *data)
++{
++	u32 val = 0x1;
++	struct regmap *m;
++	int ret;
++
++	if (!gta8_cp2_running)
++		return NOTIFY_DONE;
++	ret = sprdwcn_bus_reg_write(GTA8_CP_RESET_REG, &val, 4);
++	pr_info(GTA8_TAG "reboot: CP2 back in reset (ret %d)\n", ret);
++	m = gta8_find_pmic();
++	if (m) {
++		gta8_rails_off(m);
++		pr_info(GTA8_TAG "reboot: vddwifipa + vddwcn off, bound bits cleared (vendor shutdown state)\n");
++	}
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block gta8_reboot_nb = {
++	.notifier_call = gta8_reboot_notify,
++};
++
++void gta8_wcn_cp2_released(void)
++{
++	static bool registered;
++
++	gta8_cp2_running = true;
++	if (!registered && !register_reboot_notifier(&gta8_reboot_nb))
++		registered = true;
++	pr_info(GTA8_TAG "CP2 released, reboot notifier %s\n",
++		registered ? "armed" : "FAILED");
++}
++
++void gta8_wcn_wait_rootfs(void)
++{
++	wait_for_initramfs();
++}

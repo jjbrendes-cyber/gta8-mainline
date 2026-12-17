@@ -1,0 +1,85 @@
+uwe5622: GTA8 (Unisoc UMS512, Galaxy Tab A8) board flavor: Kconfig + Makefiles
+
+--- a/Kconfig
++++ b/Kconfig
+@@ -3,6 +3,7 @@
+ 	select AW_WIFI_DEVICE_UWE5622 if ARCH_SUNXI
+ 	select AW_BIND_VERIFY if ARCH_SUNXI
+ 	select RK_WIFI_DEVICE_UWE5622 if ARCH_ROCKCHIP
++	select GTA8_WIFI_DEVICE_UWE5622 if ARCH_SPRD
+ 	help
+ 	  This is support for spreadtrum wireless chip.
+ 
+--- a/Makefile
++++ b/Makefile
+@@ -1,4 +1,4 @@
+-ifneq ($(CONFIG_AW_WIFI_DEVICE_UWE5622)$(CONFIG_RK_WIFI_DEVICE_UWE5622),)
++ifneq ($(CONFIG_AW_WIFI_DEVICE_UWE5622)$(CONFIG_RK_WIFI_DEVICE_UWE5622)$(CONFIG_GTA8_WIFI_DEVICE_UWE5622),)
+ obj-y += unisocwcn/
+ endif
+ obj-$(CONFIG_WLAN_UWE5622)    += unisocwifi/
+--- a/unisocwcn/Kconfig
++++ b/unisocwcn/Kconfig
+@@ -89,6 +89,18 @@
+ 	  please say "y".
+ 	  Thanks.
+ 
++config GTA8_WIFI_DEVICE_UWE5622
++	bool "Samsung Galaxy Tab A8 (Unisoc UMS512) board support for marlin3 lite"
++	depends on ARM64 && MMC && OF && GPIOLIB && REGMAP && SPI
++	select WCN_BSP_DRIVER_BUILDIN if !MODULES
++	default n
++	help
++	  Marlin3 lite (UWE5622-compatible, chipid 0x2355b001) on the
++	  sdio1 host of the Unisoc UMS512 in the Galaxy Tab A8 (SM-X200).
++	  Power/reset/enumeration come from mmc-pwrseq-simple; the
++	  SC2730 PMIC WCN rails, the CP2 pub-int and SDIO data
++	  GPIO interrupts are set up by platform/gta8_board.c.
++
+ config AW_BIND_VERIFY
+ 	bool "allwinner wcn bind verify"
+ 	depends on AW_WIFI_DEVICE_UWE5622
+--- a/unisocwcn/Makefile
++++ b/unisocwcn/Makefile
+@@ -83,6 +83,13 @@
+ WCN_HW_TYPE := sdio
+ endif
+ 
++ifeq ($(CONFIG_GTA8_WIFI_DEVICE_UWE5622),y)
++export CONFIG_WCN_SDIO = y
++ccflags-y += -DCONFIG_UWE5622
++BSP_CHIP_ID := uwe5622
++WCN_HW_TYPE := sdio
++endif
++
+ MODULE_NAME := $(BSP_CHIP_ID)_bsp_$(WCN_HW_TYPE)
+ 
+ ifneq ($(UNISOC_FW_PATH_CONFIG),)
+@@ -332,6 +339,27 @@
+ endif
+ ### ---------- Allwinner end ---------- ###
+ 
++### ---------- Samsung Galaxy Tab A8 (UMS512) start ---------- ###
++# Reuses the Allwinner "mainline mmc-pwrseq board" code paths (CONFIG_AW_BOARD:
++# dummy chip_en, card stays enumerated, mmc_hw_reset on re-power, firmware
++# from the filesystem) plus GTA8 deltas guarded by
++# CONFIG_GTA8_WIFI_DEVICE_UWE5622 (platform/gta8_board.c, wcn_boot.c).
++# Flags follow the Samsung 4.14 vendor build + live DT (sprd-marlin3 node):
++# adma-tx/adma-rx, external data IRQ (m2-wakeup-ap, gpio 32), pub int
++# (m2-to-ap-irq, gpio 94), mem_pd firmware.
++ifeq ($(CONFIG_GTA8_WIFI_DEVICE_UWE5622),y)
++ccflags-y += -DCONFIG_AW_BOARD
++ccflags-y += -DCONFIG_WCN_POWER_UP_DOWN
++ccflags-y += -DCONFIG_WCN_LOOPCHECK
++ccflags-y += -DCONFIG_MEM_PD
++ccflags-y += -DCONFIG_SDIO_TX_ADMA_MODE
++ccflags-y += -DCONFIG_SDIO_RX_ADMA_MODE
++# no CONFIG_SDIO_INBAND_INT: external GPIO data irq like the vendor
++# no CONFIG_BT_WAKE_HOST_EN / WL_WAKE_HOST_EN (allwinner,sunxi-btlpm only)
++$(MODULE_NAME)-y += platform/gta8_board.o
++endif
++### ---------- Samsung Galaxy Tab A8 (UMS512) end ---------- ###
++
+ ifdef CONFIG_WCN_BSP_DRIVER_BUILDIN
+ #
+ # Support sprdwcn_bsp build-in.

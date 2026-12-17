@@ -1,0 +1,18 @@
+# Galaxy Tab A8 real DRM/KMS display (apply with scripts/kconfig/merge_config.sh or ml-build's config step)
+CONFIG_DRM=y
+CONFIG_DRM_KMS_HELPER=y
+CONFIG_DRM_SPRD=y
+CONFIG_DRM_MIPI_DSI=y
+CONFIG_DRM_PANEL=y
+CONFIG_DRM_PANEL_GTA8_HX83102E=y
+CONFIG_BACKLIGHT_CLASS_DEVICE=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_DRM_CLIENT_SELECTION=y
+# keep simpledrm: early logo/console, handed over by aperture removal at sprd_drm bind
+CONFIG_DRM_SIMPLEDRM=y
+# GEM DMA buffers are physically contiguous and must sit below 4 GiB (no IOMMU):
+# 1200x1920x4 = 9 MiB per buffer, fbdev overalloc 100% = 18 MiB -> raise CMA
+CONFIG_DMA_CMA=y
+CONFIG_CMA_SIZE_MBYTES=128
+# must stay off (no driver may touch the GSP/IOMMU sharing 0x20300000)
+# CONFIG_SPRD_IOMMU is not set

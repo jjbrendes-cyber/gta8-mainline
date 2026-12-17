@@ -1,0 +1,80 @@
+uwe5622: GTA8 built-in: add the unisoc_wifi device from a delayed work (gta8_start_delay_ms / gta8_start)
+
+--- a/unisocwifi/wl_core.c
++++ b/unisocwifi/wl_core.c
+@@ -20,6 +20,8 @@
+ #include <linux/debugfs.h>
+ #include <linux/kthread.h>
+ #include <linux/version.h>
++#include <linux/initrd.h>
++#include <linux/workqueue.h>
+ #include <marlin_platform.h>
+ #include <linux/of.h>
+ #include "sprdwl.h"
+@@ -769,11 +771,56 @@
+ 
+ #ifdef OTT_UWE
+ static struct platform_device *unisoc_pdev;
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++/*
++ * Built in on the Galaxy Tab A8: sprdwl_probe() powers the chip and loads
++ * the CP2 firmware at once (start_marlin()), which needs the sdio1 card
++ * enumerated and the initramfs unpacked. Add the device from a delayed
++ * work instead of from the initcall. gta8_start_delay_ms < 0: never
++ * (bring Wi-Fi up later by hand: echo 1 > .../gta8_start).
++ */
++static int gta8_start_delay_ms = 3000;
++module_param(gta8_start_delay_ms, int, 0444);
++MODULE_PARM_DESC(gta8_start_delay_ms, "delay before Wi-Fi power on at boot (ms, <0 = manual)");
++
++static void gta8_wlan_start_work(struct work_struct *work)
++{
++	if (unisoc_pdev)
++		return;
++	wait_for_initramfs();
++	wl_info("gta8: adding unisoc_wifi device (powers CP2)\n");
++	unisoc_pdev = platform_device_alloc("unisoc_wifi", -1);
++	if (unisoc_pdev && platform_device_add(unisoc_pdev) != 0) {
++		wl_err("register platform device unisoc wifi failed\n");
++		platform_device_put(unisoc_pdev);
++		unisoc_pdev = NULL;
++	}
++}
++static DECLARE_DELAYED_WORK(gta8_wlan_start, gta8_wlan_start_work);
++
++static int gta8_start_set(const char *val, const struct kernel_param *kp)
++{
++	schedule_delayed_work(&gta8_wlan_start, 0);
++	return 0;
++}
++static const struct kernel_param_ops gta8_start_ops = {
++	.set = gta8_start_set,
++};
++module_param_cb(gta8_start, &gta8_start_ops, NULL, 0200);
++MODULE_PARM_DESC(gta8_start, "write anything: add the Wi-Fi device now");
++#endif
++
+ static int __init unisoc_wlan_init(void)
+ {
+ 	int ret;
+ 
+ 	ret = platform_driver_register(&sprdwl_driver);
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++	if (!ret && gta8_start_delay_ms >= 0)
++		schedule_delayed_work(&gta8_wlan_start,
++				      msecs_to_jiffies(gta8_start_delay_ms));
++	return ret;
++#endif
+ 	if (!ret) {
+ 		unisoc_pdev = platform_device_alloc("unisoc_wifi", -1);
+ 		if (platform_device_add(unisoc_pdev) != 0)
+@@ -785,6 +832,9 @@
+ 
+ static void __exit unisoc_wlan_exit(void)
+ {
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++    cancel_delayed_work_sync(&gta8_wlan_start);
++#endif
+     platform_driver_unregister(&sprdwl_driver);
+ #ifdef CP2_RESET_SUPPORT
+     cancel_work_sync(&sprdwl_reprobe_work);

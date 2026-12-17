@@ -1,0 +1,6 @@
+# Tab A8 Alpine (busybox init, no OpenRC). boot.sh = network, ssh, udev, seatd; session.sh = compositor.
+::sysinit:/etc/distro/boot.sh
+::respawn:/etc/distro/session.sh
+tty2::respawn:/sbin/getty 38400 tty2
+::ctrlaltdel:/sbin/reboot -f
+::shutdown:/bin/sync

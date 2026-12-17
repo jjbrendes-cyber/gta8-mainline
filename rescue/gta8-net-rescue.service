@@ -1,0 +1,5 @@
+[Unit]
+Description=Restart the tablet if it has been unreachable for 15 minutes (gta8)
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gta8-net-rescue.sh

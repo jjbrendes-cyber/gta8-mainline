@@ -1,0 +1,10 @@
+# Never commit vendor firmware, boot images or device dumps
+*.bin
+*.img
+*.tar
+*.dtb
+*.sqfs
+*.ko
+*.log
+live.dts
+fw/

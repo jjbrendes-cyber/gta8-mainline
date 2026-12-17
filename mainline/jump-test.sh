@@ -1,0 +1,30 @@
+#!/bin/bash
+# PC side: jump-test.sh N "label"  - ships the current WSL build as Image-testN, jumps, waits, reports.
+N=$1; LABEL=$2
+KEY=~/.ssh/gta8_ed25519; O="-i $KEY -o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=no"
+HERE=/path/to/gta8-mainline/mainline
+PUSH=/path/to/push; mkdir -p $PUSH
+# USB IPv6 link-local fallback: when Windows gets no IPv4 on the RNDIS link (seen Dec 17) and Tailscale is stuck
+ll() { powershell.exe -NoProfile -Command '$i=(Get-NetAdapter | ?{$_.InterfaceDescription -match "NDIS based"} | select -First 1).ifIndex; if($i){Get-NetNeighbor -InterfaceIndex $i -AddressFamily IPv6 -ErrorAction SilentlyContinue | ?{$_.IPAddress -like "fe80*" -and $_.State -ne "Unreachable"} | select -First 1 | %{"$($_.IPAddress)%$i"}}' 2>/dev/null | tr -d '\r'; }
+pick() { for a in 10.15.19.82 $(ll) TABLET_TAILSCALE_IP; do timeout 35 ssh $O phablet@$a true 2>/dev/null && { echo $a; return; }; done; }
+A=$(pick); [ -n "$A" ] || { echo "TABLET UNREACHABLE"; exit 1; }
+case $A in *:*) SA="[$A]";; *) SA=$A;; esac
+if [ -n "$ML" ]; then  # ML=1: mainline test - ships push/Image-ml + ums512-gta8-test.dtb, no UT initrd, PMIC wdt kept on
+  cp $PUSH/Image-ml $PUSH/Image-test$N; cp $PUSH/ums512-gta8-test.dtb $PUSH/dtb-test$N.dtb
+  scp -q $O $PUSH/dtb-test$N.dtb phablet@$SA:kexec-work/ || exit 1
+  ssh $O phablet@$A "touch ~/kexec-work/no-initrd-test$N ~/kexec-work/keep-pmic-wdt-test$N"
+else
+echo "cp ~/code/kexec-build/KERNEL_OBJ/arch/arm64/boot/Image /path/to/push/Image-test$N" | wsl -d gta8-build -- bash -s
+fi
+SHA=$(sha256sum $PUSH/Image-test$N | cut -d' ' -f1); echo "image sha $SHA via $A"
+scp -q $O $PUSH/Image-test$N $HERE/tablet-jump.sh phablet@$SA:kexec-work/ || exit 1
+ssh $O phablet@$A "sed -i 's/\r$//' ~/kexec-work/tablet-jump.sh; ls ~/kexec-work/Image-test* | grep -v 'test$N\$' | head -n -1 | xargs -r rm -f; echo '' | sudo -S -p '' bash ~/kexec-work/tablet-jump.sh $N $SHA '$LABEL'" || exit 1
+echo "jumped at $(date +%T)"; sleep 40
+for i in $(seq 1 150); do A=$(pick); [ -n "$A" ] && break; sleep 4; done
+[ -n "$A" ] || { echo "HANG? tablet not back after ~7 min"; exit 2; }
+echo "back at $(date +%T) via $A"
+timeout 60 ssh $O phablet@$A "uname -v; printf 'initrd-start '; od -An -tx1 /proc/device-tree/chosen/linux,initrd-start | tr -d ' \n'; echo; cut -d' ' -f1 /proc/uptime
+ echo '' | sudo -S -p '' sh -c 'tr -d \"\\r\" < /proc/last_kmsg > /home/phablet/kexec-work/last_kmsg-kexec-test$N.txt; chown phablet /home/phablet/kexec-work/last_kmsg-kexec-test$N.txt'
+ L=~/kexec-work/last_kmsg-kexec-test$N.txt; B=\$(grep -n 'Bye!' \$L | tail -1 | cut -d: -f1); echo \"bye-line \$B of \$(wc -l < \$L)\"
+ grep -anE 'gta8-mlinit|gta8-seclog|Linux version|gta8-kexec|gta8-dbg|Bad mode|Kernel panic|Internal error|Unable to handle' \$L | tail -n 12 | cut -c1-190
+ P=\$(grep -nE 'Bad mode|Kernel panic|Internal error|Unable to handle' \$L | awk -F: -v b=\${B:-0} '\$1>b{print \$1; exit}'); [ -n \"\$P\" ] && { echo '--- before crash'; sed -n \"\$((P-14)),\$((P+1))p\" \$L | cut -c1-190; }"

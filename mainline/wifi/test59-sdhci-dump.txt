@@ -1,0 +1,31 @@
+dmesg | grep -A28 'Timeout waiting for hardware' | head -30 | cut -c1-120
+[   12.263944] mmc1: Timeout waiting for hardware interrupt.
+[   12.269027] mmc1: sdhci: ============ SDHCI REGISTER DUMP ===========
+[   12.274104] mmc1: sdhci: Sys addr:  0x00000001 | Version:  0x00000004
+[   12.279249] mmc1: sdhci: Blk size:  0x00000004 | Blk cnt:  0x00000000
+[   12.284338] mmc1: sdhci: Argument:  0x14001e04 | Trn mode: 0x00000013
+[   12.289325] mmc1: sdhci: Present:   0x01f00206 | Host ctl: 0x00000012
+[   12.294371] mmc1: sdhci: Power:     0x00000000 | Blk gap:  0x00000000
+[   12.299358] mmc1: sdhci: Wake-up:   0x00000000 | Clock:    0x00000207
+[   12.304267] mmc1: sdhci: Timeout:   0x0000000d | Int stat: 0x00000000
+[   12.309175] mmc1: sdhci: Int enab:  0x037f000b | Sig enab: 0x037f000b
+[   12.314095] mmc1: sdhci: ACmd stat: 0x00000000 | Slot int: 0x00000000
+[   12.318944] mmc1: sdhci: Caps:      0x1e6d0080 | Caps_1:   0x08000007
+[   12.323848] mmc1: sdhci: Cmd:       0x0000353a | Max curr: 0x00ffffff
+[   12.328692] mmc1: sdhci: Resp[0]:   0x00001000 | Resp[1]:  0x00000000
+[   12.333551] mmc1: sdhci: Resp[2]:   0x00000000 | Resp[3]:  0x00000000
+[   12.338382] mmc1: sdhci: Host ctl2: 0x00003001
+[   12.343299] mmc1: sdhci: ADMA Err:  0x00000003 | ADMA Ptr: 0x00000000fb702200
+[   12.348136] mmc1: sdhci: ============================================
+[   12.354316] unisoc-wcn mmc1:8800:1: readl 0x405e73b0 failed: -110
+[   12.360128] unisoc-wcn mmc1:8800:1: sdio abort: CCCR ver 0x43 -> 0x43
+[   12.370315] unisoc-wcn mmc1:8800:1: aon 0x140: eb 3c 0f 00 00 00 00 00 66 00 00 00 00 00 00 00
+[   16.139977] random: crng init done
+[   23.669543] gta8-ml: mmc: 56 block devices, ro flags: 1/1
+[   23.687526] gta8-ml: mmc card: DP6DBB size 122142720 sectors, timing 
+[   23.875364] gta8-ml: net rx 257/0err tx 19/0err; irq  19: 467 0 0 0 0 0 0 0 GICv3 101 Level musb-hdrc.9.auto
+[   23.888863] gta8-ml: alive 30s; usb0 up; udc state configured
+[   53.902615] gta8-ml: leases: 0 bytes; arp: 10.15.19.107     0x1         0x2         02:00:00:a8:00:02     *        us
+[   53.930510] gta8-ml: net rx 306/0err tx 37/0err; irq  19: 597 0 0 0 0 0 0 0 GICv3 101 Level musb-hdrc.9.auto
+[   53.943024] gta8-ml: alive 60s; usb0 up; udc state configured
+~ # [6n

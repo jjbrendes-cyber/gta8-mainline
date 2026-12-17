@@ -1,0 +1,31 @@
+dmesg | grep -iE 'unisoc-wcn|mmc1' | grep -v 'sdhci:' | cut -c1-220
+[    1.805382] mmc1: Switching signalling voltage failed
+[    1.852622] mmc1: SDHCI controller on 71200000.mmc [71200000.mmc] using ADMA 64-bit
+[    1.877338] mmc1: new high speed SDIO card at address 8800
+[    1.882523] unisoc-wcn mmc1:8800:1: probe: func 1 vendor 0x0000 device 0x0000 class 0x00
+[    1.887192] unisoc-wcn mmc1:8800:1: rx gpio no (blind rx), pub-int gpio no (poll STS0)
+[    1.892338] unisoc-wcn mmc1:8800:1: step 1: sdio setup (func1 enable, blksz 840)
+[    1.901118] unisoc-wcn mmc1:8800:1: func1 enabled, blksz 840, host max_blk_size 1024 max_req 524288
+[    1.901235] unisoc-wcn mmc1:8800:1: slave irq enable: ret 0, FBR 0x1ca = 0x03
+[    1.901250] unisoc-wcn mmc1:8800:1: step 2: chip id + CP GPIO1 pull-up off
+[    1.901459] unisoc-wcn mmc1:8800:1: chipid 0x2355b001 (MLAB, vendor log: 0x2355b001 = Marlin3Lite AB)
+[    1.901934] unisoc-wcn mmc1:8800:1: CP_GPIO1 = 0x0
+[    1.902099] unisoc-wcn mmc1:8800:1: xpe efuse 0x0 (vendor log: 0)
+[    1.908124] unisoc-wcn mmc1:8800:1: AD_DCXO_BONDING_OPT 0x618c -> 26 MHz BUFFER mode (DT: TSX) (vendor then switches dcxo18 off; we leave rails alone)
+[    1.908668] unisoc-wcn mmc1:8800:1: aon 0x140: e1 3c 0f 13 00 00 00 00 66 00 00 00 00 00 00 00
+[    1.908685] unisoc-wcn mmc1:8800:1: step 3: request_firmware(wcnmodem.bin)
+[    1.910308] unisoc-wcn mmc1:8800:1: wcnmodem.bin: 950272 bytes, first word 0x001a0aa0
+[    1.924431] unisoc-wcn mmc1:8800:1: raw image (magic 0x1a0aa0), sending 947200 bytes (clamped to FIRMWARE_MAX_SIZE)
+[    1.952957] unisoc-wcn mmc1:8800:1: step 4: download to CP2 RAM
+[    2.152988] unisoc-wcn mmc1:8800:1: downloaded 947200 bytes to 0x40500000 in 185 ms
+[    2.157996] unisoc-wcn mmc1:8800:1: readback ok: a0 0a 1a 00 19 03 10 00 7b 03 10 00 9d 03 10 00 c1 03 10 00 db 03 10 00 f3 03 10 00 00 00 00 00
+[    2.163011] unisoc-wcn mmc1:8800:1: step 5: release CP2 (CP_RESET_REG bit0 = 0)
+[    2.172738] unisoc-wcn mmc1:8800:1: PUB_INT_EN0 = 0x7d
+[    2.182583] unisoc-wcn mmc1:8800:1: CP_RESET_REG 0x40088288 = 0x1 (expect bit0 set = held)
+[    2.187923] unisoc-wcn mmc1:8800:1: CP2 released, CP_RESET_REG now 0x0
+[    2.192910] unisoc-wcn mmc1:8800:1: step 6: calibration handshake at SYNC 0x405e73b0
+[   12.263944] mmc1: Timeout waiting for hardware interrupt.
+[   12.354316] unisoc-wcn mmc1:8800:1: readl 0x405e73b0 failed: -110
+[   12.360128] unisoc-wcn mmc1:8800:1: sdio abort: CCCR ver 0x43 -> 0x43
+[   12.370315] unisoc-wcn mmc1:8800:1: aon 0x140: eb 3c 0f 00 00 00 00 00 66 00 00 00 00 00 00 00
+~ # [6n

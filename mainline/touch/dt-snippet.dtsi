@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Galaxy Tab A8 touch (Himax HX83102E on spi2) - additions for the mainline
+ * test DT (ums512-gta8-test.dts). Mainline ums512.dtsi has NO spi nodes and
+ * NO AP EIC node; both are added here.
+ *
+ * Needs: CONFIG_SPI_SPRD=y, CONFIG_GPIO_EIC_SPRD=y (both off in ~/code/mainline/.config
+ * today), plus the driver (gta8-himax-spi.c). For fw_upload=1 also FW_LOADER
+ * and the firmware file (see NOTES.md).
+ *
+ * Sources: live.dts spi@70a00000 (line 1655), himax_touch@0 (line 1737),
+ * EIC async gpio@320000a0 (line 2261, phandle 0x127), pll2 (phandle 0x07),
+ * apapb-gate (0x1c), ap-clk (0x1d).
+ */
+
+#include <dt-bindings/clock/sprd,ums512-clk.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/*
+ * AP EIC, async sub-block (live: "sprd,sharkl5pro-eic-async", 4 banks at
+ * 0x320200a0/0x320300a0/0x322300a0/0x322700a0, GIC SPI 72). Mainline driver
+ * gpio-eic-sprd.c only knows "sprd,sc9860-eic-async" and takes at most 3 banks
+ * (SPRD_EIC_MAX_BANK); the touch INT is EIC 0 = bank 0, so 3 banks are enough.
+ * All EIC sub-types share SPI 72 through the driver's notifier, so declaring
+ * only this one is fine. Its clock gate (aonapb_gate CLK_EIC_EB) is left on by
+ * the bootloader; the mainline driver takes no clocks.
+ */
+&aon {
+	ap_eic_async: gpio@200a0 {
+		compatible = "sprd,sc9860-eic-async";
+		reg = <0x200a0 0x20>,
+		      <0x300a0 0x20>,
+		      <0x2300a0 0x20>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>;
+	};
+};
+
+/* apb@70000000 has no label in mainline ums512.dtsi -> path reference */
+&{/soc/apb@70000000} {
+	spi2: spi@a00000 {
+		compatible = "sprd,sc9860-spi";
+		reg = <0xa00000 0x1000>;
+		interrupts = <GIC_SPI 7 IRQ_TYPE_LEVEL_HIGH>;
+		/* live: <apapb 7> <ap_clk 12> <pll2 3>, names enable/spi/source */
+		clock-names = "enable", "spi", "source";
+		clocks = <&apapb_gate CLK_SPI2_EB>,
+			 <&ap_clk CLK_AP_SPI2>,
+			 <&pll2 CLK_TWPLL_192M>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		touchscreen@0 {
+			compatible = "samsung,gta8-himax";
+			reg = <0>;			/* native CS0 (live cs-gpios = <0 0 0>) */
+			spi-max-frequency = <10000000>;	/* driver caps at 9.6 MHz like vendor */
+			spi-cpol;			/* SPI mode 3 */
+			spi-cpha;
+			interrupts-extended = <&ap_eic_async 0 IRQ_TYPE_EDGE_FALLING>;
+			/*
+			 * Only driven if the driver is loaded with fw_upload=1
+			 * (requested GPIOD_ASIS). Vendor: low = reset.
+			 */
+			reset-gpios = <&ap_gpio 145 GPIO_ACTIVE_LOW>;
+			touchscreen-size-x = <1200>;
+			touchscreen-size-y = <1920>;
+		};
+	};
+};

@@ -1,0 +1,59 @@
+// Wi-Fi milestone 1 (wifi/PLAN.md): enumerate the marlin3 WCN chip on sdio1 (0x71200000).
+// Rails stay as the old kernel left them across kexec -> fixed always-on dummies.
+/ {
+	wcn_vmmc: regulator-wcn-vmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "wcn-vmmc-dummy";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+	wcn_vqmmc: regulator-wcn-vqmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "wcn-vqmmc-dummy";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+	};
+	wcn_pwrseq: wcn-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		/* CHIP_EN (ap_gpio 143) then RST_N (ap_gpio 95); 200 ms off = cold reset after kexec */
+		reset-gpios = <&ap_gpio 143 GPIO_ACTIVE_LOW>, <&ap_gpio 95 GPIO_ACTIVE_LOW>;
+		post-power-on-delay-ms = <20>;
+		power-off-delay-us = <200000>;
+	};
+};
+
+&{/soc/apb@70000000} {
+	sdio1: mmc@1200000 {
+		compatible = "sprd,sdhci-r11";
+		reg = <0x1200000 0x1000>;
+		interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&ap_clk CLK_SDIO1_2X>, <&apapb_gate CLK_SDIO1_EB>;
+		clock-names = "sdio", "enable";
+		assigned-clocks = <&ap_clk CLK_SDIO1_2X>;
+		assigned-clock-parents = <&pll1 CLK_RPLL>;
+		bus-width = <4>;
+		non-removable;
+		no-sd;
+		no-mmc;
+		cap-sd-highspeed;
+		cap-sdio-irq;
+		keep-power-in-suspend;
+		max-frequency = <50000000>;
+		vmmc-supply = <&wcn_vmmc>;
+		vqmmc-supply = <&wcn_vqmmc>;
+		mmc-pwrseq = <&wcn_pwrseq>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		/* status lines for unisoc-wcn (read only). Live DT: 94/32 with flag 1, but the vendor
+		 * reads them raw (of_get_named_gpio), so ACTIVE_HIGH here = vendor semantics. */
+		wcn@1 {
+			reg = <1>;
+			m2-wakeup-ap-gpios = <&ap_gpio 32 GPIO_ACTIVE_HIGH>;	/* rx data irq */
+			m2-to-ap-irq-gpios = <&ap_gpio 94 GPIO_ACTIVE_HIGH>;	/* pub int */
+		};
+	};
+};
