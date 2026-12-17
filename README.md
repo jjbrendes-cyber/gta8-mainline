@@ -9,6 +9,10 @@ battery and USB drivers. (It's sideways for now; the panel is natively portrait.
 
 **Work in progress, roughly 40% of the way to a daily-usable tablet.**
 
+![The mainline kernel's boot log printed on the panel over the display driver's color-bar test pattern](docs/boot-console.jpg)
+
+*Boot console on the panel: the kernel's log drawn over the display driver's color-bar test pattern. Our own drivers show up in it (`gta8-usb`, `marlin_init`, the Himax touch firmware load), all the way to `Run /init`.*
+
 ## Status
 
 | Part | State |
