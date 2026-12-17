@@ -84,4 +84,4 @@ from the Armbian `uwe5622` Wi-Fi driver.
 
 Built by Jake using Claude Code.
 
-Thanks to the UBports, postmarketOS and Armbian communities, and to Samsung for publishing the kernel source.
+Thanks to the UBports, postmarketOS (now Nura) and Armbian communities, and to Samsung for publishing the kernel source.
