@@ -15,6 +15,21 @@ elif git -C "$ML" apply --check "$P"; then
 	git -C "$ML" apply "$P"
 	echo "ml-add-drm: applied $(grep -c '^diff --git' "$P") files"
 else
-	echo "ml-add-drm: patch does not apply (tree changed?)" >&2
-	exit 1
+	# An older version of this patch may be applied (e.g. the pre-test-69 one): put the
+	# files this patch touches back to HEAD (only this patch touches them), then apply.
+	echo "ml-add-drm: patch does not apply as-is; resetting its files to HEAD and retrying"
+	for f in $(grep '^+++ b/' "$P" | sed 's#^+++ b/##'); do
+		if git -C "$ML" cat-file -e "HEAD:$f" 2>/dev/null; then
+			git -C "$ML" checkout HEAD -- "$f"
+		else
+			rm -f "$ML/$f"
+		fi
+	done
+	if git -C "$ML" apply --check "$P"; then
+		git -C "$ML" apply "$P"
+		echo "ml-add-drm: applied $(grep -c '^diff --git' "$P") files (after reset)"
+	else
+		echo "ml-add-drm: patch does not apply (tree changed?)" >&2
+		exit 1
+	fi
 fi

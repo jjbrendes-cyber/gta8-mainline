@@ -70,7 +70,13 @@ struct dpu_context {
 	bool evt_stop;
 	const struct sprd_dpu_soc *soc;
 	struct sprd_ums512_glue glue;
+	/* no irq handler (irq_off param or storm guard): poll INT_RAW instead */
+	bool irq_poll;
+	unsigned int irq_count;
+	unsigned long irq_window;
 };
+
+extern bool sprd_dpu_irq_off;
 
 /**
  * Sprd DPU device structure

@@ -57,6 +57,7 @@ PKGS="alpine-base busybox-extras dropbear dropbear-scp openssh-sftp-server doas
  sway swaybg foot wvkbd font-dejavu
  weston weston-backend-drm weston-shell-desktop weston-terminal weston-clients
  mesa-dri-gallium mesa-egl mesa-gbm mesa-gles
+ iw wireless-regdb wpa_supplicant
  evtest drm_info"
 if [ "${REUSE:-0}" = 1 ] && [ -f "$ROOT/lib/apk/db/installed" ]; then echo "REUSE=1: keeping $ROOT"; else
 newroot "$ROOT"
@@ -153,7 +154,11 @@ fi  # REUSE
 for f in $(cd "$WIN/rootfs" && find . -type f); do
   mkdir -p "$ROOT/$(dirname "$f")"; tr -d '\r' < "$WIN/rootfs/$f" > "$ROOT/$f"
 done
-chmod 755 "$ROOT"/etc/distro/*.sh
+chmod 755 "$ROOT"/etc/distro/*.sh; chmod 755 "$ROOT"/usr/local/bin/wifi
+# Wi-Fi firmware for the uwe5622 kernel (proprietary: from the tablet, local only - lives in wifi/fw, never published)
+F=$WIN/../wifi/fw
+if [ -f $F/wcnmodem.bin ]; then mkdir -p "$ROOT/lib/firmware"; cp $F/wcnmodem.bin "$ROOT/lib/firmware/"
+  [ -f $F/wifi_board_config.ini ] && for n in 1 2; do cp $F/wifi_board_config.ini "$ROOT/lib/firmware/wifi_2355b001_${n}ant.ini"; done; echo "== wifi firmware added"; fi
 # GPU proof binary (gpu/userspace/gpu-proof.c, built by build-gpu-user.sh); run via /lib/ld-musl (its interp points at /alpine)
 [ -f ~/code/ml-gpu-user/slim/usr/bin/gpu-proof ] && { mkdir -p "$ROOT/usr/local/bin"; cp ~/code/ml-gpu-user/slim/usr/bin/gpu-proof "$ROOT/usr/local/bin/"; chmod 755 "$ROOT/usr/local/bin/gpu-proof"; echo "== gpu-proof added"; }
 chmod 600 "$ROOT/etc/doas.d/distro.conf" 2>/dev/null || true

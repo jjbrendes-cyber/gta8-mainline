@@ -94,3 +94,97 @@ All match gta8-disp.c. The 0xa8/0xac/0xb0 match comes from choosing the ums512 n
    them fully either way.
 10. Not upstream-ready: the binding YAMLs are not updated for the new compatibles and reg-names, and the glue should
     become clk/reset/phy providers. For upstream the panel belongs in panel-himax-hx83102.c.
+
+## Test 69 (Dec 17 10:26, DISP=drm): no sprd DRM card - cause and fix (PC-only)
+
+Seen: sprd-drm-drv, sprd-dpu-drv and sprd-dsi-drv all bound, devices_deferred empty, panel backlight
+registered, but no sprd card, and no sprd/dpu/dsi/panel line in dmesg. Backlight sysfs writes changed the
+current by 0 mA. Touch firmware upload failed with -5.
+
+**Cause: the component master could never complete its match.** `drm_of_component_probe()` adds the node
+that `ports` points at as the CRTC match. In our DT (and in the sprd binding) that is the DPU's `port` node,
+not the DPU device node. The match used `component_compare_of`, which needs `dev->of_node == data`, so the
+DPU component never matched, the aggregate never completed, and `sprd_drm_bind` never ran. There is no error
+for this, which is why dmesg was silent. The platform drivers still show as "bound", because
+`component_master_add_with_match` and `component_add` succeed. Mainline sprd has the same bug. It has no
+in-tree DTS user, so nobody hit it.
+
+What follows from that:
+- The panel probed and attached (DSI `component_add` ran on host attach), but `drm_panel_prepare` never
+  ran, so the panel was never powered, reset or given its init commands. `gta8_bl_update` returns early
+  while `ctx->on` is false, which explains the 0 mA.
+- The touch upload failed with -5 because the TDDI panel half was never powered or released from reset.
+  If touch probes before the first modeset it can still fail once DRM works, because touch then probes
+  before panel prepare. Watch the order of these lines.
+
+Fix (sprd_drm.c): `sprd_drm_compare_of()` matches the device node itself, a `port` node against its
+parent, or an `endpoint` node against its grandparent. The DSI is still matched by its device node, through
+the remote-endpoint walk.
+
+Logging added (all `dev_info`/`drm_info`, every error path `dev_err` with the code). Expected order:
+1. `sprd-drm: ports[0] = /dpu@20300000/port (owner /dpu@20300000)`, then `component master added`
+2. `dpu: probed, component added` and `dsi: probed, DSI host registered`
+3. `panel-gta8-hx83102e ...: probed, attached to DSI host (gpios ...)`, then
+   `dsi: host attach ...: 4 lanes ... hs 997000 kHz` and `dsi: component added`
+4. `sprd-drm: component match /dpu@20300000/port -> 20300000.dpu` (NEW: this line never appeared before)
+   and `... /dsi@20400000 -> 20400000.dsi`
+5. `sprd-drm: master bind start`, `dpu: component bind start/done`, `dpu: context ready, irq N`,
+   `dsi: possible crtcs 0x00000001`, `dsi: panel bridge attached`, `dsi: component bind done`,
+   `all components bound (1 crtc, 1 encoder, 1 connector)`
+6. `firmware framebuffers (simpledrm) removed`, `registered DRM minor N`, `master bind done`
+7. First modeset (from fbdev): `dpu: mode_set_nofb 1200x1920`, `dsi: encoder mode_set`, `dsi: d-phy locked`,
+   `dpu: crtc atomic_enable`, panel `prepare: power + reset`, `sent 58 init commands`, `power mode 0x9d`,
+   `dsi: encoder enable done`, `backlight DCS 0x51 = ... sent`
+
+Where it stops tells you what is next. No line 4 means a match problem; check
+/sys/kernel/debug/device_component/display-subsystem (needs debugfs). Line 5 with an error code means bind.
+No line 7 means fbdev or client setup. `backlight ... stored, panel not prepared yet` on a sysfs write
+means the modeset never reached panel prepare.
+
+Other changes: ml-add-drm.sh now recovers when an older version of this patch is applied (it resets the
+patch's files to HEAD and applies again). It is still idempotent. Note: ml-build.sh's non-drm branch removes
+the patch with `apply -R` of the current patch, so a tree that still holds the OLD version must be reset by
+running a DISP=drm build once, or by `git checkout` of drivers/gpu/drm/{sprd,panel}.
+New drm-compile-scratch.sh regenerates the patch from src/ (mkpatch.sh) and compile-checks it in
+~/ml-drm-scratch (git archive copy). ~/code/mainline is only read. Result Dec 17: patch 14 files,
+1848 lines, applies to ~/code/mainline (`--check`), W=1, MAKE_RC=0, 0 errors, 0 warnings.
+
+## Test 71: the match works, DPU bind fails -22 (drmm vs .destroy)
+
+Test 71: `component match /dpu@20300000/port -> 20300000.dpu`, then a WARN in `__drmm_universal_plane_alloc`
+(`funcs->destroy` set), `planes init failed: -22`, `component_bind_all failed -22`. The DSI `component_add`
+returned that error from the panel's `mipi_dsi_attach`, so the panel probe failed too.
+Mainline sprd mixes drmm allocators with manual `.destroy` callbacks. Fixed:
+- plane funcs and CRTC funcs: `.destroy` removed (`drmm_universal_plane_alloc` / `drmm_crtc_alloc_with_planes`
+  reject it)
+- encoder: `drm_encoder_init` + `.destroy = drm_encoder_cleanup` -> `drmm_encoder_init` with no `.destroy`
+- `sprd_dsi_unbind`: dropped `drm_of_panel_bridge_remove()` (the bridge is from `devm_drm_of_get_bridge`) and
+  `drm_encoder_cleanup()` (now drmm). Both would have run twice.
+devm resources taken in bind (irq, ioremaps, panel bridge) are fine: the component core opens a devres
+group per component bind and releases it on unbind or failure.
+Compile (scratch): 14 files, 1902 lines, W=1, 0 errors, 0 warnings; `git apply --check` on ~/code/mainline OK.
+Expected next: `dpu: component bind done`, then the line-5..7 sequence above.
+
+## Test 73: pipeline up, then CPU0 stuck in irq/softirq (DPU irq storm suspected)
+
+Test 73: the whole pipeline came up in 0.35 s (panel 0x9d, backlight sent, fb0 sprddrmfb). Then no log
+after 1.3 s, and rcu stalls on CPU0 in softirq until the 600 s failsafe.
+Register layout checked against vendor dpu_r4p0.c dpu_isr(): DPU INT_EN/CLR/STS/RAW 0x1E0-0x1EC and
+bits 0-5 match. The ISR was not wrong for those. **What was missing:** the IOMMU-VAU interrupts (MMU_INT
+EN/CLR/STS 0x8A0/0x8A4/0x8A8) share the DPU irq line, and the vendor ISR clears them. The live
+vendor kernel leaves MMU_INT_EN = 0xff (display-live-regs.txt). Our VAU runs in VA-out-of-range bypass,
+so every fetch can raise VAOR. Nobody cleared it, so it stayed asserted on a level irq: the storm. The
+cause is still not proven on hardware.
+Changes:
+- `sprd_dpu.irq_off` (bootarg, **default 1**): the irq is not requested, all DPU and MMU ints are masked,
+  update-done and stop-done are polled on INT_RAW (raw latches with INT_EN = 0, as in gta8-disp), there is
+  no drm_vblank_init, so commits are no_vblank, and the flip event is sent from atomic_flush.
+- The MMU ints are always masked and cleared: at bind (the old values are logged), in init_r4p0, and in
+  the ISR (clear + mask whatever fires).
+- Storm guard (irq mode): more than 10000 irqs in 1 s -> logs `IRQ STORM ... int_en/sts/raw mmu_en/mmu_sts`,
+  masks everything, then disable_irq_nosync and switches to polling.
+Lines to look for: `dpu: old mmu_int_en 0x.. mmu_sts 0x.. int_raw 0x..` (0xff here supports the theory),
+`irq_off=1: irq 17 NOT requested`, `no vblank support`, `crtc atomic_enable (polled, no irq)`. Expect none of
+`dpu poll for ... time out`. Then the A/B test is `sprd_dpu.irq_off=0`: either it stays healthy (MMU clear
+fixed it) or `IRQ STORM` prints the guilty bits.
+Compile (scratch): patch 14 files, 2099 lines, W=1, 0 errors, 0 warnings; applies to ~/code/mainline.

@@ -24,6 +24,8 @@ rep('\tdata->regmap = dev_get_regmap(dev->parent, NULL);\n','''\tdata->regmap = 
 ''')
 # Samsung stores the last capacity as integer % in bits 7:0 + tenths in bits 11:8 (mainline reads 11:0 as %)
 rep('*cap = value & SC27XX_FGU_CAP_AREA_MASK;','*cap = value & GENMASK(7, 0);\t/* gta8: Samsung layout */')
+# current_now: Samsung reads SC27XX_FGU_CURRENT (0x2c); mainline reads CURRENT_BUF (0xf0), which gives garbage on sc2730 (test 66: -1.09e9 uA)
+rep('ret = regmap_read(data->regmap, data->base + SC27XX_FGU_CURRENT_BUF,\n\t\t\t  &cur);','ret = regmap_read(data->regmap, data->base + SC27XX_FGU_CURRENT,\t/* gta8: as Samsung */\n\t\t\t  &cur);')
 rep('{ .compatible = "sprd,sc2731-fgu", },','{ .compatible = "sprd,sc2731-fgu", },\n\t{ .compatible = "sprd,sc2730-fgu", },')
 open(p,'w').write(s)
 PY

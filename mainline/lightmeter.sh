@@ -6,9 +6,11 @@
 # Uses current_avg: current_now is broken on sc2730 (bogus -1.09e9 values; mainline calc bug). Test 66: dark ~+1 mA, bl 4095 ~-270 mA.
 # Usage: sh lightmeter.sh [cycles=3] [secs=8]
 C=${1:-3}; S=${2:-8}
-BL=/sys/module/gta8_disp/parameters/brightness
+BL=/sys/module/gta8_disp/parameters/brightness; MAX=4095
+# DRM build: the panel driver registers a standard backlight device instead
+[ -w "$BL" ] || { B=$(ls -d /sys/class/backlight/* 2>/dev/null | head -n1); [ -n "$B" ] && { BL=$B/brightness; MAX=$(cat $B/max_brightness); }; }
 PS=$(ls -d /sys/class/power_supply/*fgu* 2>/dev/null | head -n1)
-[ -w "$BL" ] || { echo "LIGHTMETER: no $BL (needs gta8-disp with brightness param)"; exit 1; }
+[ -w "$BL" ] || { echo "LIGHTMETER: no $BL (needs gta8-disp brightness param or /sys/class/backlight)"; exit 1; }
 [ -r "$PS/current_avg" ] || { echo "LIGHTMETER: no fuel-gauge current_avg"; exit 1; }
 OLD=$(cat $BL)
 avg() {  # sample current_avg (uA) every 0.25 s for $S s after 1 s settle
@@ -21,7 +23,7 @@ avg() {  # sample current_avg (uA) every 0.25 s for $S s after 1 s settle
 R=""; i=0
 while [ $i -lt $C ]; do
   echo 0 > $BL; d=$(avg)
-  echo 4095 > $BL; b=$(avg)
+  echo $MAX > $BL; b=$(avg)
   echo "cycle $i: dark ${d} mA, bright ${b} mA, step $((b - d)) mA"
   R="$R $((b - d))"; i=$((i + 1))
 done

@@ -16,7 +16,8 @@ Files here:
 ## How uwe5622 finds and powers the chip (task 1)
 - Layers: `unisocwcn` (wcn_bus + sdiohal + marlin boot/sleep/mem_pd/loopcheck, built as `uwe5622_bsp_sdio`),
   `unisocwifi` (sprdwl_ng FullMAC cfg80211 driver, no mac80211), `tty-sdio` (BT over SDIO -> /dev/ttyBT0 + rfkill).
-  All three self-register platform devices ("uwe_bsp", "unisoc_wifi", "mtty") when no DT node -> **no DT node needed**.
+  All three self-register platform devices ("uwe_bsp", "unisoc_wifi", "mtty") when no DT node -> **no DT node needed**
+  - BUT only without CONFIG_WCN_PARSE_DTS, which the RK flavor adds: see "Test 68 fix".
 - Board flavors are Makefile ccflags: AW (Allwinner H6/H616) = `-DCONFIG_AW_BOARD -DCONFIG_UWE5622`, RK = DT-parsed.
   The Armbian AW path is already "mainline style": chip_en/power are dummies ("need manually set GPIO"),
   the card is enumerated by the mmc core (mmc-pwrseq-simple on those boards too), sdiohal_remove_card() is a no-op,
@@ -148,3 +149,51 @@ forever (pub-int irq not firing -> check gpio 94 polarity/trigger: request is IR
 6. Power: rails stay on after Wi-Fi off unless gta8_pmic_off=1; CP2 left running at mainline reboot can wedge the
    normal kernel's driver (see test 61).
 7. Size: ~45k lines of vendor code built in; debugfs/procfs/log threads (wcn_log, rdc_debug, slp_test) all start.
+
+## Test 68 fix (Dec 17, PC only, not yet run on the tablet)
+**What was wrong.** The oops was `mdbg_proc` NULL (get_loopcheck_status+0x8 = `ldr w0,[x0,#0x1c8]`, mdbg_proc->fail_count;
+not marlin_dev): proc_fs_init() never ran because **marlin_probe() never ran**. Cause: our arm64 .config also has
+ARCH_SUNXI and ARCH_ROCKCHIP, so `SPARD_WLAN_SUPPORT` selected the RK and AW flavors next to GTA8. The RK Makefile block
+added `-DCONFIG_WCN_PARSE_DTS` (+ RK_BOARD, SDIO_INBAND_INT, CHECK_DRIVER_BY_CHIPID, BT/WL_WAKE_HOST_EN), which compiles
+out `platform_device_register(&uwe_device)` and makes the uwe_bsp driver match only a "unisoc,uwe_bsp" DT node (we have
+none) -> driver registered, nothing to probe (objdump of test-68-era marlin_init: no platform_device_register call).
+The same flags also skipped our gpio-32 data irq patch (it is in the !PARSE_DTS branch) and turned in-band irq on.
+Empty /sys/bus/sdio/drivers before Wi-Fi start is **by design**: sdiohal registers its sdio driver inside
+start_marlin -> chip_power_on (after the gta8 PMIC step), it was not part of the bug.
+
+**What changed.**
+- 0001: RK/AW selects get `&& !ARCH_SPRD`, RK/AW symbols `depends on !GTA8_WIFI_DEVICE_UWE5622` (stale .config values
+  are dropped by olddefconfig); unisocwcn/Makefile `$(error)` if GTA8 is mixed with RK/AW. ml-build.sh also does
+  `-d RK_WIFI_DEVICE_UWE562x -d AW_WIFI_DEVICE_UWE5622 -d AW_BIND_VERIFY` and prints them.
+- 0003: `#error` in wcn_boot.c if PARSE_DTS/RK_BOARD/INBAND_INT/CHECK_DRIVER_BY_CHIPID leak into a GTA8 build;
+  marlin_init logs register results and whether uwe_bsp probed; `marlin_probe_done` flag; start_marlin/stop_marlin
+  return -ENODEV with a log line if not probed; get_loopcheck_status returns -ENODEV if mdbg_proc is NULL;
+  new `marlin_gta8_wifi_ready()` (marlin_platform.h) = uwe_bsp probed AND the chip's SDIO func 1 exists.
+- 0002: gta8_wcn_find_sdio_func(): wcn@1 DT node -> parent sdio1 platform dev -> mmcN host -> card -> "...:1" func,
+  plus its bound driver name (warns if something other than sdiohal holds it, e.g. unisoc-wcn built in by mistake).
+- 0004: gta8_wlan_start_work polls marlin_gta8_wifi_ready() every 500 ms (up to `sprdwl_ng.gta8_start_wait_ms`,
+  default 30000) and only then adds unisoc_wifi; on timeout it logs and never calls start_marlin.
+- Scratch compile (`T=~/ml-uwe` - a WSL restart wiped /tmp mid-session): 0 errors; FLAVOR only GTA8;
+  wcn_boot flags now AW_BOARD MEM_PD SDIO_RX_ADMA_MODE (no PARSE_DTS/RK/INBAND); marlin_init calls
+  platform_device_register again. New W=1 "unused" warnings (bt_wake helpers, marlin_match_table) are expected now.
+
+**Expect on the next tablet test** (`dmesg | grep -iE 'WCN|gta8|sdiohal|marlin|sprdwl'`):
+1. ~1.5 s: `marlin_init entry! (gta8: no DT node, self-registered uwe_bsp)`, `WCN gta8: m2-to-ap-irq-gpios = gpio ...`,
+   `WCN gta8: m2-wakeup-ap-gpios = gpio ...` (sdiohal ext irq), `marlin_probe ok!`, `gta8: uwe_bsp probed (marlin_dev set)`.
+   If instead `gta8: uwe_bsp NOT probed after init (dev X drv Y)` -> registration error code is in that line.
+2. ~4.5 s: `gta8: ready: uwe_bsp probed, sdio func mmc1:8800:1, driver (none, sdiohal binds at power on)`, then
+   `gta8: adding unisoc_wifi device (powers CP2)`, `start_marlin [MARLIN_WIFI]`, then the "First on-hardware test plan" list.
+   (If the card is slow: `gta8: waiting for uwe_bsp + SDIO card (max 30000 ms)` first.)
+3. Failure now = log, no oops: `gta8: Wi-Fi NOT started: ... not ready after 30000 ms`, or
+   `start_marlin [..]: uwe_bsp (marlin) not probed, refusing`. After the "not ready" timeout, `echo 1 > /sys/module/sprdwl_ng/parameters/gta8_start` retries (not after a failed sprdwl probe: the device stays added).
+
+### Test 70 follow-up (lookup returned -517 for 30 s although mmc1:8800:1 existed)
+- Most likely the first DT node with `m2-wakeup-ap-gpios` was not wcn@1 (e.g. a leftover vendor marlin node whose
+  parent has no platform device). Now `gta8_wcn_node()` prefers the node whose parent is `sprd,sdhci-r11` (or named
+  `wcn`); also used for the gpio 94/32 lookups, which now log `(from /soc/.../wcn@1)`.
+- The walk now goes by name: platform dev -> child `mmcN` (no ':') -> child `mmcN:RCA` -> child `mmcN:RCA:1`.
+- With verbose (first try at ~4.5 s and the final try) each failing step logs a distinct line:
+  `WCN gta8: sdio lookup: step 1: no DT node ...` / `step 2: ... no parent` / `step 3: no platform device for <node>` /
+  `step 4: <pdev> has no mmcN host child (driver ...)` / `step 5: mmcN has no mmcN:RCA card child` /
+  `step 6: card ... has no child ...:1`. Success line unchanged: `gta8: ready: ... sdio func mmc1:8800:1`.
+- Scratch compile: 0 errors, no gta8_board warnings; patches regenerated and re-verified against the working tree.

@@ -88,6 +88,12 @@ for c in /sys/class/drm/card*-*; do [ -e "$c/status" ] && log "connector $(basen
 
 # --- seat daemon (libseat: the compositor gets DRM + input fds from it, no logind needed)
 seatd -g seat > /run/seatd.log 2>&1 &
+# Wi-Fi radio proof: if a wlan0 shows up (WIFI=uwe kernel), bring it up and log how many networks a scan sees (count only, no names)
+( for i in $(seq 1 40); do [ -e /sys/class/net/wlan0 ] && break; sleep 1; done
+  if [ -e /sys/class/net/wlan0 ]; then
+    ip link set wlan0 up && log "wlan0 up"; sleep 3
+    for t in 1 2 3; do n=$(iw dev wlan0 scan 2>/tmp/scan.err | grep -c '^BSS '); log "wifi scan $t: $n networks $(head -c 120 /tmp/scan.err)"; [ "$n" -gt 0 ] && break; sleep 5; done
+  fi ) &
 # GPU proof (Mali-G52 via panfrost): logs "distro: gpu-proof ..." lines to dmesg; frame goes to fb0 before the desktop takes over
 if [ "$GPUPROOF" = 1 ] && [ -x /usr/local/bin/gpu-proof ]; then
   ( for i in $(seq 1 20); do [ -e /dev/dri/renderD128 ] && break; sleep 1; done

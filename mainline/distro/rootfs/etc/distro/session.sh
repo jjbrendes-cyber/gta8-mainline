@@ -9,8 +9,8 @@ for i in $(seq 1 20); do [ -e /dev/dri/card0 ] && break; sleep 1; done
 
 mkconf() {   # $1 = wm; writes /run/distro/<wm>.conf for the current ROTATE/SCALE
   mkdir -p /run/distro
-  case "$ROTATE" in 90) T=90; WT=rotate-90; M="0 -1 1 1 0 0";; 180) T=180; WT=rotate-180; M="-1 0 1 0 -1 1";;
-                    270) T=270; WT=rotate-270; M="0 1 0 -1 0 1";; *) T=normal; WT=normal; M="";; esac
+  case "$ROTATE" in 90) T=90; WT=rotate-90; M="0 1 0 -1 0 1";; 180) T=180; WT=rotate-180; M="-1 0 1 0 -1 1";;
+                    270) T=270; WT=rotate-270; M="0 -1 1 1 0 0";; *) T=normal; WT=normal; M="";; esac
   if [ "$1" = sway ]; then
     KBD=$(command -v wvkbd-mobintl || command -v wvkbd-deskintl || true)
     {

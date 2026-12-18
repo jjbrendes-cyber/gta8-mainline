@@ -90,10 +90,10 @@ index 0000000..0b331fa
 +};
 diff --git a/drivers/gpu/drm/panel/panel-gta8-hx83102e.c b/drivers/gpu/drm/panel/panel-gta8-hx83102e.c
 new file mode 100644
-index 0000000..5bfb48e
+index 0000000..0c08532
 --- /dev/null
 +++ b/drivers/gpu/drm/panel/panel-gta8-hx83102e.c
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,315 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Samsung Galaxy Tab A8 (SM-X200) panel: Himax HX83102E TDDI ("lcd_hx83102e_xy_hsd_mipi_hdp"),
@@ -229,6 +229,7 @@ index 0000000..5bfb48e
 +	u8 mode = 0;
 +	int ret;
 +
++	dev_info(&ctx->dsi->dev, "prepare: power + reset, then init commands\n");
 +	gpiod_set_value_cansleep(ctx->avdd, 1);		/* sprd,power-vsp-on-delay = 3 */
 +	msleep(3);
 +	gpiod_set_value_cansleep(ctx->avee, 1);		/* vsn-on-delay 8 + reset-delay-vspn 5 */
@@ -242,6 +243,7 @@ index 0000000..5bfb48e
 +
 +	ret = gta8_send_init(ctx);
 +	if (ret) {
++		dev_err(&ctx->dsi->dev, "prepare: init sequence failed: %d, powering off\n", ret);
 +		gta8_power_off(ctx);
 +		return ret;
 +	}
@@ -261,6 +263,7 @@ index 0000000..5bfb48e
 +	struct gta8_panel *ctx = to_gta8(panel);
 +
 +	/* still in video mode with LP commands allowed; the DSI host goes down next */
++	dev_info(&ctx->dsi->dev, "disable: display off + sleep in\n");
 +	mipi_dsi_dcs_set_display_off(ctx->dsi);
 +	mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
 +	msleep(120);
@@ -273,6 +276,7 @@ index 0000000..5bfb48e
 +{
 +	struct gta8_panel *ctx = to_gta8(panel);
 +
++	dev_info(&ctx->dsi->dev, "unprepare: power off\n");
 +	ctx->on = false;
 +	gta8_power_off(ctx);
 +	return 0;
@@ -304,9 +308,16 @@ index 0000000..5bfb48e
 +	u8 buf[3] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, (v >> 8) & 0x0f, v & 0xff };
 +	ssize_t ret;
 +
-+	if (!ctx->on)
-+		return 0;	/* applied by the next enable */
++	if (!ctx->on) {
++		/* applied by the next enable; nothing reaches the panel before prepare */
++		dev_info(&ctx->dsi->dev, "backlight %u stored, panel not prepared yet\n", v);
++		return 0;
++	}
 +	ret = gta8_write_typed(ctx, MIPI_DSI_DCS_LONG_WRITE, buf, sizeof(buf));
++	if (ret < 0)
++		dev_err(&ctx->dsi->dev, "backlight DCS 0x51 %u failed: %zd\n", v, ret);
++	else
++		dev_info(&ctx->dsi->dev, "backlight DCS 0x51 = %u sent\n", v);
 +	return ret < 0 ? ret : 0;
 +}
 +
@@ -366,6 +377,9 @@ index 0000000..5bfb48e
 +		drm_panel_remove(&ctx->base);
 +		return dev_err_probe(dev, ret, "dsi attach\n");
 +	}
++	dev_info(dev, "probed, attached to DSI host (gpios reset %d avdd %d avee %d)\n",
++		 gpiod_get_value_cansleep(ctx->reset), gpiod_get_value_cansleep(ctx->avdd),
++		 gpiod_get_value_cansleep(ctx->avee));
 +	return 0;
 +}
 +
@@ -646,18 +660,23 @@ index 3091dfd..3d20233 100644
  	/* SETTLE_TIME:
  	 * This time is used for receiver. So for transmitter,
 diff --git a/drivers/gpu/drm/sprd/sprd_dpu.c b/drivers/gpu/drm/sprd/sprd_dpu.c
-index 6699039..9bef805 100644
+index 6699039..c31e9aa 100644
 --- a/drivers/gpu/drm/sprd/sprd_dpu.c
 +++ b/drivers/gpu/drm/sprd/sprd_dpu.c
-@@ -9,6 +9,7 @@
+@@ -6,9 +6,12 @@
+ #include <linux/component.h>
+ #include <linux/delay.h>
+ #include <linux/dma-buf.h>
++#include <linux/interrupt.h>
  #include <linux/io.h>
++#include <linux/iopoll.h>
  #include <linux/module.h>
  #include <linux/of.h>
 +#include <linux/of_device.h>
  #include <linux/of_graph.h>
  #include <linux/platform_device.h>
  #include <linux/wait.h>
-@@ -28,6 +29,8 @@
+@@ -28,6 +31,8 @@
  /* Global control registers */
  #define REG_DPU_CTRL	0x04
  #define REG_DPU_CFG0	0x08
@@ -666,10 +685,16 @@ index 6699039..9bef805 100644
  #define REG_PANEL_SIZE	0x20
  #define REG_BLEND_SIZE	0x24
  #define REG_BG_COLOR	0x2C
-@@ -48,6 +51,15 @@
+@@ -47,6 +52,20 @@
+ #define REG_DPU_INT_EN		0x1E0
  #define REG_DPU_INT_CLR		0x1E4
  #define REG_DPU_INT_STS		0x1E8
- 
++#define REG_DPU_INT_RAW		0x1EC
++/* dpu-r4p0: IOMMU-VAU interrupts share the DPU irq line (vendor dpu_r4p0.c dpu_isr) */
++#define REG_MMU_INT_EN		0x8A0
++#define REG_MMU_INT_CLR		0x8A4
++#define REG_MMU_INT_STS		0x8A8
++
 +/* r4p0 only */
 +#define REG_WB_CTRL		0x1B4
 +#define REG_DPU_ENHANCE_CFG	0x200
@@ -678,11 +703,85 @@ index 6699039..9bef805 100644
 +
 +/* VAU_CFG: b0 enable (off), b1 clock gate enable, b4 VA-out-of-range bypass */
 +#define IOMMU_VAU_OFF_BYPASS	0x12
-+
+ 
  /* DPI control registers */
  #define REG_DPI_CTRL		0x1F0
- #define REG_DPI_H_TIMING	0x1F4
-@@ -401,11 +413,51 @@ static void sprd_dpu_flip(struct sprd_dpu *dpu)
+@@ -125,6 +144,36 @@ struct sprd_plane {
+ 	struct drm_plane base;
+ };
+ 
++/*
++ * Test 73: with the irq requested, CPU0 got stuck in irq/softirq right after the
++ * first modeset (rcu stalls, no userspace). The old kernel leaves MMU_INT_EN = 0xff,
++ * and with the VAU in VA-out-of-range bypass every fetch raises VAOR, which nobody
++ * cleared -> level irq storm. Default for now: no irq at all, poll INT_RAW, no vblank.
++ * sprd_dpu.irq_off=0 on the kernel command line brings the irq back (with the MMU
++ * clear and a storm guard).
++ */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "sprd_dpu."
++bool sprd_dpu_irq_off = true;
++module_param_named(irq_off, sprd_dpu_irq_off, bool, 0444);
++MODULE_PARM_DESC(irq_off, "1 = no DPU irq: poll INT_RAW, no vblank irq (default 1)");
++
++#define DPU_IRQ_STORM_LIMIT	10000	/* irqs per second */
++
++/* polled wait for an INT_RAW bit (raw latches even with INT_EN = 0, see gta8-disp.c) */
++static int dpu_poll_raw(struct sprd_dpu *dpu, u32 bit, const char *what)
++{
++	struct dpu_context *ctx = &dpu->ctx;
++	u32 val;
++	int ret;
++
++	ret = readl_poll_timeout(ctx->base + REG_DPU_INT_RAW, val, val & bit, 50, 500000);
++	writel(bit, ctx->base + REG_DPU_INT_CLR);
++	if (ret)
++		drm_err(dpu->drm, "dpu poll for %s time out (raw 0x%x)\n", what, val);
++	return ret;
++}
++
+ static int dpu_wait_stop_done(struct sprd_dpu *dpu)
+ {
+ 	struct dpu_context *ctx = &dpu->ctx;
+@@ -133,6 +182,11 @@ static int dpu_wait_stop_done(struct sprd_dpu *dpu)
+ 	if (ctx->stopped)
+ 		return 0;
+ 
++	if (ctx->irq_poll) {
++		ctx->stopped = true;
++		return dpu_poll_raw(dpu, BIT_DPU_INT_DONE, "stop done");
++	}
++
+ 	rc = wait_event_interruptible_timeout(ctx->wait_queue, ctx->evt_stop,
+ 					      msecs_to_jiffies(500));
+ 	ctx->evt_stop = false;
+@@ -152,6 +206,9 @@ static int dpu_wait_update_done(struct sprd_dpu *dpu)
+ 	struct dpu_context *ctx = &dpu->ctx;
+ 	int rc;
+ 
++	if (ctx->irq_poll)
++		return dpu_poll_raw(dpu, BIT_DPU_INT_UPDATE_DONE, "reg update done");
++
+ 	ctx->evt_update = false;
+ 
+ 	rc = wait_event_interruptible_timeout(ctx->wait_queue, ctx->evt_update,
+@@ -389,11 +446,14 @@ static void sprd_dpu_flip(struct sprd_dpu *dpu)
+ 	/* update trigger and wait */
+ 	if (ctx->if_type == SPRD_DPU_IF_DPI) {
+ 		if (!ctx->stopped) {
++			if (ctx->irq_poll)	/* drop a stale latched UPDATE_DONE */
++				writel(BIT_DPU_INT_UPDATE_DONE, ctx->base + REG_DPU_INT_CLR);
+ 			dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_REG_UPDATE);
+ 			dpu_wait_update_done(dpu);
+ 		}
+ 
+-		dpu_reg_set(ctx, REG_DPU_INT_EN, BIT_DPU_INT_ERR);
++		if (!ctx->irq_poll)
++			dpu_reg_set(ctx, REG_DPU_INT_EN, BIT_DPU_INT_ERR);
+ 	} else if (ctx->if_type == SPRD_DPU_IF_EDPI) {
+ 		dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_RUN);
+ 
+@@ -401,11 +461,58 @@ static void sprd_dpu_flip(struct sprd_dpu *dpu)
  	}
  }
  
@@ -712,11 +811,18 @@ index 6699039..9bef805 100644
 +	for (i = 0; i < DPU_R4P0_MAX_LAYERS; i++)
 +		layer_reg_wr(ctx, REG_LAY_CTRL, 0x00, i);
 +	writel(0xffff, ctx->base + REG_DPU_INT_CLR);
++	/* VAU is bypassed: its VA-out-of-range irqs must stay off (old kernel: 0xff) */
++	writel(0x00, ctx->base + REG_MMU_INT_EN);
++	writel(0xff, ctx->base + REG_MMU_INT_CLR);
 +
 +	/* r4p0 ENABLES the DPI halt for the Unisoc DSI host (r2p0 clears it), no ext TE */
 +	dpu_reg_clr(ctx, REG_DPI_CTRL, BIT_DPU_EDPI_TE_EN | BIT_DPU_EDPI_FROM_EXTERNAL_PAD);
 +	dpu_reg_set(ctx, REG_DPI_CTRL, BIT_DPU_DPI_HALT_EN);
 +
++	if (ctx->irq_poll) {
++		writel(0x00, ctx->base + REG_DPU_INT_EN);
++		return;
++	}
 +	writel(BIT_DPU_INT_DONE | BIT_DPU_INT_ERR | BIT_DPU_INT_UPDATE_DONE |
 +	       BIT_DPU_INT_VSYNC, ctx->base + REG_DPU_INT_EN);
 +}
@@ -734,7 +840,7 @@ index 6699039..9bef805 100644
  	writel(0x00, ctx->base + REG_BG_COLOR);
  	writel(0x00, ctx->base + REG_MMU_EN);
  	writel(0x00, ctx->base + REG_MMU_PPN1);
-@@ -454,7 +506,7 @@ static void sprd_dpu_fini(struct sprd_dpu *dpu)
+@@ -454,7 +561,7 @@ static void sprd_dpu_fini(struct sprd_dpu *dpu)
  	struct dpu_context *ctx = &dpu->ctx;
  
  	writel(0x00, ctx->base + REG_DPU_INT_EN);
@@ -743,7 +849,14 @@ index 6699039..9bef805 100644
  }
  
  static void sprd_dpi_init(struct sprd_dpu *dpu)
-@@ -583,13 +635,13 @@ static const struct drm_plane_funcs sprd_plane_funcs = {
+@@ -577,19 +684,19 @@ static const struct drm_plane_helper_funcs sprd_plane_helper_funcs = {
+ static const struct drm_plane_funcs sprd_plane_funcs = {
+ 	.update_plane = drm_atomic_helper_update_plane,
+ 	.disable_plane	= drm_atomic_helper_disable_plane,
+-	.destroy = drm_plane_cleanup,
++	/* no .destroy: drmm_universal_plane_alloc() cleans up (and WARNs/-EINVAL if set) */
+ 	.reset = drm_atomic_helper_plane_reset,
+ 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
  	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
  };
  
@@ -759,7 +872,7 @@ index 6699039..9bef805 100644
  		plane_type = (i == 0) ? DRM_PLANE_TYPE_PRIMARY :
  					DRM_PLANE_TYPE_OVERLAY;
  
-@@ -622,6 +674,17 @@ static void sprd_crtc_mode_set_nofb(struct drm_crtc *crtc)
+@@ -622,6 +729,19 @@ static void sprd_crtc_mode_set_nofb(struct drm_crtc *crtc)
  
  	drm_display_mode_to_videomode(mode, &dpu->ctx.vm);
  
@@ -769,6 +882,8 @@ index 6699039..9bef805 100644
 +	 * mode_set (DSI/D-PHY bring-up) and before any other DPU register access
 +	 * of the commit. After the reset the DPU is stopped until sprd_dpu_run().
 +	 */
++	drm_info(dpu->drm, "dpu: mode_set_nofb %dx%d pclk %d kHz\n",
++		 mode->hdisplay, mode->vdisplay, mode->clock);
 +	if (dpu->ctx.soc->has_glue) {
 +		sprd_ums512_glue(&dpu->ctx.glue, UMS512_GLUE_DPU_ON);
 +		dpu->ctx.stopped = true;
@@ -777,7 +892,95 @@ index 6699039..9bef805 100644
  	drm_for_each_encoder_mask(encoder, crtc->dev,
  				  crtc->state->encoder_mask) {
  		dsi = encoder_to_dsi(encoder);
-@@ -786,7 +849,11 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
+@@ -640,9 +760,12 @@ static void sprd_crtc_atomic_enable(struct drm_crtc *crtc,
+ {
+ 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
+ 
++	drm_info(dpu->drm, "dpu: crtc atomic_enable (%s)\n",
++		 dpu->ctx.irq_poll ? "polled, no irq" : "irq");
+ 	sprd_dpu_init(dpu);
+ 
+-	drm_crtc_vblank_on(&dpu->base);
++	if (drm_dev_has_vblank(dpu->drm))
++		drm_crtc_vblank_on(&dpu->base);
+ }
+ 
+ static void sprd_crtc_atomic_disable(struct drm_crtc *crtc,
+@@ -651,7 +774,9 @@ static void sprd_crtc_atomic_disable(struct drm_crtc *crtc,
+ 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
+ 	struct drm_device *drm = dpu->base.dev;
+ 
+-	drm_crtc_vblank_off(&dpu->base);
++	drm_info(dpu->drm, "dpu: crtc atomic_disable\n");
++	if (drm_dev_has_vblank(dpu->drm))
++		drm_crtc_vblank_off(&dpu->base);
+ 
+ 	sprd_dpu_fini(dpu);
+ 
+@@ -703,8 +828,8 @@ static const struct drm_crtc_helper_funcs sprd_crtc_helper_funcs = {
+ 	.atomic_disable	= sprd_crtc_atomic_disable,
+ };
+ 
++/* no .destroy: drmm_crtc_alloc_with_planes() cleans up (and rejects .destroy) */
+ static const struct drm_crtc_funcs sprd_crtc_funcs = {
+-	.destroy	= drm_crtc_cleanup,
+ 	.set_config	= drm_atomic_helper_set_config,
+ 	.page_flip	= drm_atomic_helper_page_flip,
+ 	.reset		= drm_atomic_helper_crtc_reset,
+@@ -748,7 +873,42 @@ static irqreturn_t sprd_dpu_isr(int irq, void *data)
+ {
+ 	struct sprd_dpu *dpu = data;
+ 	struct dpu_context *ctx = &dpu->ctx;
+-	u32 reg_val, int_mask = 0;
++	u32 reg_val, int_mask = 0, mmu_val = 0;
++
++	/* storm guard: > DPU_IRQ_STORM_LIMIT irqs in 1 s -> mask everything, fall back to polling */
++	if (time_after(jiffies, ctx->irq_window + HZ)) {
++		ctx->irq_window = jiffies;
++		ctx->irq_count = 0;
++	}
++	if (++ctx->irq_count > DPU_IRQ_STORM_LIMIT) {
++		pr_err("sprd-dpu: IRQ STORM (> %d/s): int_en 0x%x sts 0x%x raw 0x%x mmu_en 0x%x mmu_sts 0x%x -> irq disabled, polling\n",
++		       DPU_IRQ_STORM_LIMIT, readl(ctx->base + REG_DPU_INT_EN),
++		       readl(ctx->base + REG_DPU_INT_STS), readl(ctx->base + REG_DPU_INT_RAW),
++		       ctx->soc->r4p0 ? readl(ctx->base + REG_MMU_INT_EN) : 0,
++		       ctx->soc->r4p0 ? readl(ctx->base + REG_MMU_INT_STS) : 0);
++		writel(0x00, ctx->base + REG_DPU_INT_EN);
++		writel(0xffff, ctx->base + REG_DPU_INT_CLR);
++		if (ctx->soc->r4p0) {
++			writel(0x00, ctx->base + REG_MMU_INT_EN);
++			writel(0xff, ctx->base + REG_MMU_INT_CLR);
++		}
++		ctx->irq_poll = true;
++		disable_irq_nosync(irq);
++		/* wake any waiter; it times out and the next wait polls */
++		ctx->evt_update = true;
++		ctx->evt_stop = true;
++		wake_up_interruptible_all(&ctx->wait_queue);
++		return IRQ_HANDLED;
++	}
++
++	if (ctx->soc->r4p0) {
++		mmu_val = readl(ctx->base + REG_MMU_INT_STS);
++		if (mmu_val) {
++			writel(mmu_val, ctx->base + REG_MMU_INT_CLR);
++			dpu_reg_clr(ctx, REG_MMU_INT_EN, mmu_val);
++			pr_warn_ratelimited("sprd-dpu: mmu int 0x%x cleared + masked\n", mmu_val);
++		}
++	}
+ 
+ 	reg_val = readl(ctx->base + REG_DPU_INT_STS);
+ 
+@@ -770,7 +930,7 @@ static irqreturn_t sprd_dpu_isr(int irq, void *data)
+ 		wake_up_interruptible_all(&ctx->wait_queue);
+ 	}
+ 
+-	if (reg_val & BIT_DPU_INT_VSYNC)
++	if ((reg_val & BIT_DPU_INT_VSYNC) && drm_dev_has_vblank(dpu->drm))
+ 		drm_crtc_handle_vblank(&dpu->base);
+ 
+ 	writel(reg_val, ctx->base + REG_DPU_INT_CLR);
+@@ -786,28 +946,63 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
  	struct dpu_context *ctx = &dpu->ctx;
  	int ret;
  
@@ -790,27 +993,63 @@ index 6699039..9bef805 100644
  	if (IS_ERR(ctx->base)) {
  		dev_err(dev, "failed to map dpu registers\n");
  		return PTR_ERR(ctx->base);
-@@ -796,9 +863,18 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
- 	if (ctx->irq < 0)
- 		return ctx->irq;
+ 	}
  
+ 	ctx->irq = platform_get_irq(pdev, 0);
+-	if (ctx->irq < 0)
++	if (ctx->irq < 0) {
++		dev_err(dev, "dpu: no irq: %d\n", ctx->irq);
+ 		return ctx->irq;
++	}
++
 +	if (ctx->soc->has_glue) {
 +		ret = sprd_ums512_glue_map(dev, &ctx->glue);
-+		if (ret)
++		if (ret) {
++			dev_err(dev, "dpu: glue register map failed: %d\n", ret);
 +			return ret;
++		}
 +		/* registers are only reachable with dispc-eb on (old kernel may have gated it) */
 +		sprd_ums512_glue(&ctx->glue, UMS512_GLUE_DPU_ON);
 +		ctx->stopped = true;
 +	}
-+
+ 
  	/* disable and clear interrupts before register dpu IRQ. */
  	writel(0x00, ctx->base + REG_DPU_INT_EN);
 -	writel(0xff, ctx->base + REG_DPU_INT_CLR);
 +	writel(ctx->soc->r4p0 ? 0xffff : 0xff, ctx->base + REG_DPU_INT_CLR);
++	if (ctx->soc->r4p0) {
++		dev_info(dev, "dpu: old mmu_int_en 0x%x mmu_sts 0x%x int_raw 0x%x -> masked\n",
++			 readl(ctx->base + REG_MMU_INT_EN), readl(ctx->base + REG_MMU_INT_STS),
++			 readl(ctx->base + REG_DPU_INT_RAW));
++		writel(0x00, ctx->base + REG_MMU_INT_EN);
++		writel(0xff, ctx->base + REG_MMU_INT_CLR);
++	}
++
++	init_waitqueue_head(&ctx->wait_queue);
++	ctx->irq_window = jiffies;
++
++	if (sprd_dpu_irq_off) {
++		ctx->irq_poll = true;
++		dev_info(dev, "dpu: irq_off=1: irq %d NOT requested, polling INT_RAW, no vblank irq\n",
++			 ctx->irq);
++		return 0;
++	}
  
  	ret = devm_request_irq(dev, ctx->irq, sprd_dpu_isr,
  			       IRQF_TRIGGER_NONE, "DPU", dpu);
-@@ -815,11 +891,15 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
+ 	if (ret) {
+-		dev_err(dev, "failed to register dpu irq handler\n");
++		dev_err(dev, "failed to register dpu irq handler: %d\n", ret);
+ 		return ret;
+ 	}
+ 
+-	init_waitqueue_head(&ctx->wait_queue);
++	dev_info(dev, "dpu: context ready, irq %d, reg 0x00 = 0x%08x\n", ctx->irq,
++		 readl(ctx->base + 0x00));
+ 
+ 	return 0;
+ }
+@@ -815,25 +1010,41 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
  static int sprd_dpu_bind(struct device *dev, struct device *master, void *data)
  {
  	struct drm_device *drm = data;
@@ -820,22 +1059,43 @@ index 6699039..9bef805 100644
  	int ret;
  
 -	plane = sprd_planes_init(drm);
-+	if (!soc)
+-	if (IS_ERR(plane))
++	dev_info(dev, "dpu: component bind start\n");
++	if (!soc) {
++		dev_err(dev, "dpu: no match data\n");
 +		return -ENODEV;
++	}
 +
 +	plane = sprd_planes_init(drm, soc->num_planes);
- 	if (IS_ERR(plane))
++	if (IS_ERR(plane)) {
++		dev_err(dev, "dpu: planes init failed: %ld\n", PTR_ERR(plane));
  		return PTR_ERR(plane);
++	}
  
-@@ -828,6 +908,7 @@ static int sprd_dpu_bind(struct device *dev, struct device *master, void *data)
+ 	dpu = sprd_crtc_init(drm, &plane->base, dev);
+-	if (IS_ERR(dpu))
++	if (IS_ERR(dpu)) {
++		dev_err(dev, "dpu: crtc init failed: %ld\n", PTR_ERR(dpu));
  		return PTR_ERR(dpu);
++	}
  
  	dpu->drm = drm;
 +	dpu->ctx.soc = soc;
  	dev_set_drvdata(dev, dpu);
  
  	ret = sprd_dpu_context_init(dpu, dev);
-@@ -841,8 +922,21 @@ static const struct component_ops dpu_component_ops = {
+-	if (ret)
++	if (ret) {
++		dev_err(dev, "dpu: context init failed: %d\n", ret);
+ 		return ret;
++	}
+ 
++	dev_info(dev, "dpu: component bind done (crtc %u, port %pOF)\n",
++		 drm_crtc_index(&dpu->base), dpu->base.port);
+ 	return 0;
+ }
+ 
+@@ -841,15 +1052,34 @@ static const struct component_ops dpu_component_ops = {
  	.bind = sprd_dpu_bind,
  };
  
@@ -858,8 +1118,22 @@ index 6699039..9bef805 100644
  	{ /* sentinel */ },
  };
  MODULE_DEVICE_TABLE(of, dpu_match_table);
+ 
+ static int sprd_dpu_probe(struct platform_device *pdev)
+ {
+-	return component_add(&pdev->dev, &dpu_component_ops);
++	int ret = component_add(&pdev->dev, &dpu_component_ops);
++
++	if (ret)
++		dev_err(&pdev->dev, "dpu: component_add failed: %d\n", ret);
++	else
++		dev_info(&pdev->dev, "dpu: probed, component added\n");
++	return ret;
+ }
+ 
+ static void sprd_dpu_remove(struct platform_device *pdev)
 diff --git a/drivers/gpu/drm/sprd/sprd_dpu.h b/drivers/gpu/drm/sprd/sprd_dpu.h
-index 157a78f..8465b45 100644
+index 157a78f..81db578 100644
 --- a/drivers/gpu/drm/sprd/sprd_dpu.h
 +++ b/drivers/gpu/drm/sprd/sprd_dpu.h
 @@ -20,6 +20,8 @@
@@ -893,17 +1167,25 @@ index 157a78f..8465b45 100644
  /**
   * Sprd DPU context structure
   *
-@@ -51,6 +68,8 @@ struct dpu_context {
+@@ -51,8 +68,16 @@ struct dpu_context {
  	wait_queue_head_t wait_queue;
  	bool evt_update;
  	bool evt_stop;
 +	const struct sprd_dpu_soc *soc;
 +	struct sprd_ums512_glue glue;
++	/* no irq handler (irq_off param or storm guard): poll INT_RAW instead */
++	bool irq_poll;
++	unsigned int irq_count;
++	unsigned long irq_window;
  };
  
++extern bool sprd_dpu_irq_off;
++
  /**
+  * Sprd DPU device structure
+  *
 diff --git a/drivers/gpu/drm/sprd/sprd_drm.c b/drivers/gpu/drm/sprd/sprd_drm.c
-index c2fd538..7ee6432 100644
+index c2fd538..de6dda1 100644
 --- a/drivers/gpu/drm/sprd/sprd_drm.c
 +++ b/drivers/gpu/drm/sprd/sprd_drm.c
 @@ -3,6 +3,7 @@
@@ -924,7 +1206,15 @@ index c2fd538..7ee6432 100644
  #include <drm/drm_gem_dma_helper.h>
  #include <drm/drm_gem_framebuffer_helper.h>
  #include <drm/drm_of.h>
-@@ -54,6 +57,7 @@ static struct drm_driver sprd_drm_drv = {
+@@ -19,6 +22,7 @@
+ #include <drm/drm_vblank.h>
+ 
+ #include "sprd_drm.h"
++#include "sprd_dpu.h"
+ 
+ #define DRIVER_NAME	"sprd"
+ #define DRIVER_DESC	"Spreadtrum SoCs' DRM Driver"
+@@ -54,6 +58,7 @@ static struct drm_driver sprd_drm_drv = {
  
  	/* GEM Operations */
  	DRM_GEM_DMA_DRIVER_OPS,
@@ -932,7 +1222,19 @@ index c2fd538..7ee6432 100644
  
  	.name			= DRIVER_NAME,
  	.desc			= DRIVER_DESC,
-@@ -75,6 +79,14 @@ static int sprd_drm_bind(struct device *dev)
+@@ -68,31 +73,54 @@ static int sprd_drm_bind(struct device *dev)
+ 	struct sprd_drm *sprd;
+ 	int ret;
+ 
++	dev_info(dev, "sprd-drm: master bind start\n");
++
+ 	sprd = devm_drm_dev_alloc(dev, &sprd_drm_drv, struct sprd_drm, drm);
+-	if (IS_ERR(sprd))
++	if (IS_ERR(sprd)) {
++		dev_err(dev, "sprd-drm: drm_dev_alloc failed: %ld\n", PTR_ERR(sprd));
+ 		return PTR_ERR(sprd);
++	}
+ 
  	drm = &sprd->drm;
  	platform_set_drvdata(pdev, drm);
  
@@ -941,13 +1243,50 @@ index c2fd538..7ee6432 100644
 +	 * bypassed (ums512), so GEM buffers must be physically below 4 GiB.
 +	 */
 +	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
-+	if (ret)
++	if (ret) {
++		dev_err(dev, "sprd-drm: 32-bit dma mask failed: %d\n", ret);
 +		return ret;
++	}
 +
  	ret = drmm_mode_config_init(drm);
- 	if (ret)
+-	if (ret)
++	if (ret) {
++		dev_err(dev, "sprd-drm: mode_config_init failed: %d\n", ret);
  		return ret;
-@@ -101,10 +113,17 @@ static int sprd_drm_bind(struct device *dev)
++	}
+ 
+ 	sprd_drm_mode_config_init(drm);
+ 
+ 	/* bind and init sub drivers */
+ 	ret = component_bind_all(drm->dev, drm);
+ 	if (ret) {
+-		drm_err(drm, "failed to bind all component.\n");
++		drm_err(drm, "sprd-drm: component_bind_all failed: %d\n", ret);
+ 		return ret;
+ 	}
+-
+-	/* vblank init */
+-	ret = drm_vblank_init(drm, drm->mode_config.num_crtc);
+-	if (ret) {
+-		drm_err(drm, "failed to initialize vblank.\n");
+-		goto err_unbind_all;
++	dev_info(dev, "sprd-drm: all components bound (%u crtc, %u encoder, %u connector)\n",
++		 drm->mode_config.num_crtc, drm->mode_config.num_encoder,
++		 drm->mode_config.num_connector);
++
++	/* vblank init (not with sprd_dpu.irq_off: no vblank source -> no_vblank commits) */
++	if (sprd_dpu_irq_off) {
++		dev_info(dev, "sprd-drm: sprd_dpu.irq_off=1, no vblank support\n");
++	} else {
++		ret = drm_vblank_init(drm, drm->mode_config.num_crtc);
++		if (ret) {
++			drm_err(drm, "sprd-drm: vblank init failed: %d\n", ret);
++			goto err_unbind_all;
++		}
+ 	}
+ 
+ 	/* reset all the states of crtc/plane/encoder/connector */
+@@ -101,9 +129,22 @@ static int sprd_drm_bind(struct device *dev)
  	/* init kms poll for handling hpd */
  	drm_kms_helper_poll_init(drm);
  
@@ -955,21 +1294,82 @@ index c2fd538..7ee6432 100644
 +	ret = aperture_remove_all_conflicting_devices(sprd_drm_drv.name);
 +	if (ret)
 +		drm_warn(drm, "failed to remove firmware framebuffers: %d\n", ret);
++	else
++		dev_info(dev, "sprd-drm: firmware framebuffers (simpledrm) removed\n");
 +
  	ret = drm_dev_register(drm, 0);
- 	if (ret < 0)
+-	if (ret < 0)
++	if (ret < 0) {
++		dev_err(dev, "sprd-drm: drm_dev_register failed: %d\n", ret);
  		goto err_kms_helper_poll_fini;
- 
-+	drm_client_setup(drm, NULL);
++	}
++	dev_info(dev, "sprd-drm: registered DRM minor %d\n", drm->primary->index);
 +
++	drm_client_setup(drm, NULL);
++	dev_info(dev, "sprd-drm: master bind done, fbdev client set up\n");
+ 
  	return 0;
  
- err_kms_helper_poll_fini:
+@@ -130,9 +171,53 @@ static const struct component_master_ops drm_component_ops = {
+ 	.unbind = sprd_drm_unbind,
+ };
+ 
++/*
++ * drm_of_component_probe() adds the node that "ports" points at (the DPU's
++ * "port" node, per the sprd,display-subsystem binding) as the CRTC match data,
++ * not the DPU device node. component_compare_of() wants dev->of_node == data,
++ * which never holds for a port node, so the aggregate never completed and the
++ * master bind never ran, silently (test 69). Match a port (or endpoint) node
++ * against the device that owns it.
++ */
++static int sprd_drm_compare_of(struct device *dev, void *data)
++{
++	struct device_node *np = data;
++	struct device_node *owner = NULL;
++
++	if (!dev->of_node)
++		return 0;
++	if (dev->of_node == np)
++		owner = np;
++	else if (of_node_name_eq(np, "port") && np->parent == dev->of_node)
++		owner = np->parent;
++	else if (of_node_name_eq(np, "endpoint") && np->parent &&
++		 np->parent->parent == dev->of_node)
++		owner = np->parent->parent;
++	if (!owner)
++		return 0;
++
++	pr_info("sprd-drm: component match %pOF -> %s (%s)\n", np, dev_name(dev),
++		dev->driver ? dev->driver->name : "no driver");
++	return 1;
++}
++
+ static int sprd_drm_probe(struct platform_device *pdev)
+ {
+-	return drm_of_component_probe(&pdev->dev, component_compare_of, &drm_component_ops);
++	struct device *dev = &pdev->dev;
++	struct device_node *port;
++	int i, ret;
++
++	for (i = 0; (port = of_parse_phandle(dev->of_node, "ports", i)); i++) {
++		dev_info(dev, "sprd-drm: ports[%d] = %pOF (owner %pOF)\n", i, port, port->parent);
++		of_node_put(port);
++	}
++
++	ret = drm_of_component_probe(dev, sprd_drm_compare_of, &drm_component_ops);
++	if (ret)
++		dev_err(dev, "sprd-drm: component master add failed: %d\n", ret);
++	else
++		dev_info(dev, "sprd-drm: component master added, waiting for dpu + dsi\n");
++	return ret;
+ }
+ 
+ static void sprd_drm_remove(struct platform_device *pdev)
 diff --git a/drivers/gpu/drm/sprd/sprd_dsi.c b/drivers/gpu/drm/sprd/sprd_dsi.c
-index 23b0e1d..ad3c50b 100644
+index 23b0e1d..2708460 100644
 --- a/drivers/gpu/drm/sprd/sprd_dsi.c
 +++ b/drivers/gpu/drm/sprd/sprd_dsi.c
-@@ -6,6 +6,7 @@
+@@ -6,11 +6,13 @@
  #include <linux/component.h>
  #include <linux/module.h>
  #include <linux/of.h>
@@ -977,7 +1377,13 @@ index 23b0e1d..ad3c50b 100644
  #include <linux/platform_device.h>
  #include <video/mipi_display.h>
  
-@@ -57,6 +58,7 @@
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_bridge.h>
++#include <drm/drm_encoder.h>
+ #include <drm/drm_of.h>
+ #include <drm/drm_probe_helper.h>
+ 
+@@ -57,6 +59,7 @@
  #define LP_HBP_EN BIT(12)
  #define LP_HFP_EN BIT(13)
  #define FRAME_BTA_ACK_EN BIT(14)
@@ -985,7 +1391,7 @@ index 23b0e1d..ad3c50b 100644
  
  #define TIMEOUT_CNT_CLK_CONFIG 0x40
  #define HTX_TO_CONFIG 0x44
-@@ -64,8 +66,11 @@
+@@ -64,8 +67,11 @@
  
  #define TX_ESC_CLK_CONFIG 0x5C
  
@@ -997,7 +1403,7 @@ index 23b0e1d..ad3c50b 100644
  
  #define GEN_HDR 0x6C
  #define GEN_DT GENMASK(5, 0)
-@@ -388,8 +393,7 @@ static u32 fmt_to_coding(u32 fmt)
+@@ -388,8 +394,7 @@ static u32 fmt_to_coding(u32 fmt)
  
  static void sprd_dsi_init(struct dsi_context *ctx)
  {
@@ -1007,7 +1413,7 @@ index 23b0e1d..ad3c50b 100644
  	u16 data_hs2lp, data_lp2hs, clk_hs2lp, clk_lp2hs;
  	u16 max_rd_time;
  	int div;
-@@ -406,7 +410,7 @@ static void sprd_dsi_init(struct dsi_context *ctx)
+@@ -406,7 +411,7 @@ static void sprd_dsi_init(struct dsi_context *ctx)
  	dsi_reg_up(ctx, VIRTUAL_CHANNEL_ID, VIDEO_PKT_VCID, 0);
  	dsi_reg_up(ctx, VIRTUAL_CHANNEL_ID, GEN_RX_VCID, 0);
  
@@ -1016,7 +1422,7 @@ index 23b0e1d..ad3c50b 100644
  	writel(div, ctx->base + TX_ESC_CLK_CONFIG);
  
  	max_rd_time = ns_to_cycle(ctx->max_rd_time, byte_clk);
-@@ -448,7 +452,7 @@ static int sprd_dsi_dpi_video(struct dsi_context *ctx)
+@@ -448,7 +453,7 @@ static int sprd_dsi_dpi_video(struct dsi_context *ctx)
  {
  	struct sprd_dsi *dsi = container_of(ctx, struct sprd_dsi, ctx);
  	struct videomode *vm = &ctx->vm;
@@ -1025,7 +1431,7 @@ index 23b0e1d..ad3c50b 100644
  	u16 bpp_x100;
  	u16 video_size;
  	u32 ratio_x1000;
-@@ -475,7 +479,7 @@ static int sprd_dsi_dpi_video(struct dsi_context *ctx)
+@@ -475,7 +480,7 @@ static int sprd_dsi_dpi_video(struct dsi_context *ctx)
  		vm->hback_porch;
  
  	writel(0, ctx->base + SOFT_RESET);
@@ -1034,7 +1440,7 @@ index 23b0e1d..ad3c50b 100644
  	dsi_reg_wr(ctx, DPI_VIDEO_FORMAT, DPI_VIDEO_MODE_FORMAT, 0, coding);
  	dsi_reg_wr(ctx, VID_MODE_CFG, VID_MODE_TYPE, 0, ctx->burst_mode);
  	byte_cycle = 95 * hline * ratio_x1000 / 100000;
-@@ -490,9 +494,22 @@ static int sprd_dsi_dpi_video(struct dsi_context *ctx)
+@@ -490,9 +495,22 @@ static int sprd_dsi_dpi_video(struct dsi_context *ctx)
  	dsi_reg_wr(ctx, VIDEO_VBLK_LINES, VFP_LINES, 0, vm->vfront_porch);
  	dsi_reg_wr(ctx, VIDEO_VBLK_LINES, VBP_LINES, 10, vm->vback_porch);
  	dsi_reg_wr(ctx, VIDEO_VBLK_LINES, VSA_LINES, 20, vm->vsync_len);
@@ -1060,7 +1466,7 @@ index 23b0e1d..ad3c50b 100644
  
  	hs_to = (hline * vm->vactive) + (2 * bpp_x100) / 100;
  	for (div = 0x80; (div < hs_to) && (div > 2); div--) {
-@@ -634,7 +651,12 @@ static int sprd_dsi_wr_pkt(struct dsi_context *ctx, u8 vc, u8 type,
+@@ -634,7 +652,12 @@ static int sprd_dsi_wr_pkt(struct dsi_context *ctx, u8 vc, u8 type,
  		return ret;
  	}
  
@@ -1074,7 +1480,7 @@ index 23b0e1d..ad3c50b 100644
  		for (i = 0, j = 0; i < len; i += j) {
  			payload = 0;
  			for (j = 0; (j < 4) && ((j + i) < (len)); j++)
-@@ -659,6 +681,10 @@ static int sprd_dsi_wr_pkt(struct dsi_context *ctx, u8 vc, u8 type,
+@@ -659,6 +682,10 @@ static int sprd_dsi_wr_pkt(struct dsi_context *ctx, u8 vc, u8 type,
  	writel(type | (vc << 6) | (wc_lsbyte << 8) | (wc_msbyte << 16),
  	       ctx->base + GEN_HDR);
  
@@ -1085,7 +1491,7 @@ index 23b0e1d..ad3c50b 100644
  	return 0;
  }
  
-@@ -684,9 +710,14 @@ static int sprd_dsi_rd_pkt(struct dsi_context *ctx, u8 vc, u8 type,
+@@ -684,9 +711,14 @@ static int sprd_dsi_rd_pkt(struct dsi_context *ctx, u8 vc, u8 type,
  		return -EINVAL;
  
  	/* 1st: send read command to peripheral */
@@ -1103,7 +1509,7 @@ index 23b0e1d..ad3c50b 100644
  
  	writel(type | (vc << 6) | (lsb_byte << 8) | (msb_byte << 16),
  	       ctx->base + GEN_HDR);
-@@ -778,6 +809,46 @@ static void sprd_dphy_fini(struct dsi_context *ctx)
+@@ -778,6 +810,46 @@ static void sprd_dphy_fini(struct dsi_context *ctx)
  	dsi_reg_up(ctx, PHY_INTERFACE_CTRL, RF_PHY_RESET_N, RF_PHY_RESET_N);
  }
  
@@ -1150,7 +1556,7 @@ index 23b0e1d..ad3c50b 100644
  static void sprd_dsi_encoder_mode_set(struct drm_encoder *encoder,
  				      struct drm_display_mode *mode,
  				 struct drm_display_mode *adj_mode)
-@@ -785,6 +856,17 @@ static void sprd_dsi_encoder_mode_set(struct drm_encoder *encoder,
+@@ -785,6 +857,21 @@ static void sprd_dsi_encoder_mode_set(struct drm_encoder *encoder,
  	struct sprd_dsi *dsi = encoder_to_dsi(encoder);
  
  	drm_display_mode_to_videomode(adj_mode, &dsi->ctx.vm);
@@ -1160,15 +1566,19 @@ index 23b0e1d..ad3c50b 100644
 +	 * the panel bridge's pre_enable (= drm_panel_prepare, which sends the init
 +	 * commands), so this is the place to get the link up.
 +	 */
++	drm_info(dsi->drm, "dsi: encoder mode_set %dx%d\n", adj_mode->hdisplay, adj_mode->vdisplay);
 +	if (dsi->ctx.soc->r1p0) {
++		int ret;
++
 +		dsi->ctx.powered = false;	/* re-init with the new mode */
-+		if (sprd_dsi_power_on(dsi))
-+			drm_err(dsi->drm, "dsi/d-phy power on failed\n");
++		ret = sprd_dsi_power_on(dsi);
++		if (ret)
++			drm_err(dsi->drm, "dsi/d-phy power on failed: %d\n", ret);
 +	}
  }
  
  static void sprd_dsi_encoder_enable(struct drm_encoder *encoder)
-@@ -798,6 +880,25 @@ static void sprd_dsi_encoder_enable(struct drm_encoder *encoder)
+@@ -798,6 +885,26 @@ static void sprd_dsi_encoder_enable(struct drm_encoder *encoder)
  		return;
  	}
  
@@ -1188,13 +1598,19 @@ index 23b0e1d..ad3c50b 100644
 +				   PHY_CLKLANE_TX_REQ_HS);
 +		sprd_dpu_run(dpu);
 +		ctx->enabled = true;
++		drm_info(dsi->drm, "dsi: encoder enable done (video mode, HS clock, dpu run)\n");
 +		return;
 +	}
 +
  	sprd_dsi_init(ctx);
  	if (ctx->work_mode == DSI_MODE_VIDEO)
  		sprd_dsi_dpi_video(ctx);
-@@ -838,7 +939,10 @@ static void sprd_dsi_encoder_disable(struct drm_encoder *encoder)
+@@ -834,11 +941,15 @@ static void sprd_dsi_encoder_disable(struct drm_encoder *encoder)
+ 		drm_warn(dsi->drm, "dsi isn't initialized\n");
+ 		return;
+ 	}
++	drm_info(dsi->drm, "dsi: encoder disable\n");
+ 
  	sprd_dpu_stop(dpu);
  	sprd_dphy_fini(ctx);
  	sprd_dsi_fini(ctx);
@@ -1205,17 +1621,69 @@ index 23b0e1d..ad3c50b 100644
  	ctx->enabled = false;
  }
  
-@@ -901,8 +1005,16 @@ static int sprd_dsi_context_init(struct sprd_dsi *dsi,
+@@ -848,8 +959,8 @@ static const struct drm_encoder_helper_funcs sprd_encoder_helper_funcs = {
+ 	.disable	= sprd_dsi_encoder_disable
+ };
+ 
++/* no .destroy: drmm_encoder_init() registers the cleanup (and rejects .destroy) */
+ static const struct drm_encoder_funcs sprd_encoder_funcs = {
+-	.destroy = drm_encoder_cleanup,
+ };
+ 
+ static int sprd_dsi_encoder_init(struct sprd_dsi *dsi,
+@@ -861,14 +972,14 @@ static int sprd_dsi_encoder_init(struct sprd_dsi *dsi,
+ 
+ 	crtc_mask = drm_of_find_possible_crtcs(dsi->drm, dev->of_node);
+ 	if (!crtc_mask) {
+-		drm_err(dsi->drm, "failed to find crtc mask\n");
++		drm_err(dsi->drm, "failed to find crtc mask (dsi port@0 -> dpu port link?)\n");
+ 		return -EINVAL;
+ 	}
+ 
+-	drm_dbg(dsi->drm, "find possible crtcs: 0x%08x\n", crtc_mask);
++	dev_info(dev, "dsi: possible crtcs 0x%08x\n", crtc_mask);
+ 
+ 	encoder->possible_crtcs = crtc_mask;
+-	ret = drm_encoder_init(dsi->drm, encoder, &sprd_encoder_funcs,
++	ret = drmm_encoder_init(dsi->drm, encoder, &sprd_encoder_funcs,
+ 			       DRM_MODE_ENCODER_DSI, NULL);
+ 	if (ret) {
+ 		drm_err(dsi->drm, "failed to init dsi encoder\n");
+@@ -886,13 +997,20 @@ static int sprd_dsi_bridge_init(struct sprd_dsi *dsi,
+ 	int ret;
+ 
+ 	dsi->panel_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
+-	if (IS_ERR(dsi->panel_bridge))
+-		return PTR_ERR(dsi->panel_bridge);
++	if (IS_ERR(dsi->panel_bridge)) {
++		ret = PTR_ERR(dsi->panel_bridge);
++		dev_err(dev, "dsi: no panel/bridge on port@1 endpoint 0: %d%s\n", ret,
++			ret == -EPROBE_DEFER ? " (panel not drm_panel_add'ed yet)" : "");
++		return ret;
++	}
+ 
+ 	ret = drm_bridge_attach(&dsi->encoder, dsi->panel_bridge, NULL, 0);
+-	if (ret)
++	if (ret) {
++		dev_err(dev, "dsi: panel bridge attach failed: %d\n", ret);
+ 		return ret;
++	}
+ 
++	dev_info(dev, "dsi: panel bridge attached\n");
+ 	return 0;
+ }
+ 
+@@ -901,8 +1019,16 @@ static int sprd_dsi_context_init(struct sprd_dsi *dsi,
  {
  	struct platform_device *pdev = to_platform_device(dev);
  	struct dsi_context *ctx = &dsi->ctx;
 +	int ret;
-+
+ 
+-	ctx->base = devm_platform_ioremap_resource(pdev, 0);
 +	ctx->soc = of_device_get_match_data(dev);
 +	if (!ctx->soc)
 +		return -ENODEV;
- 
--	ctx->base = devm_platform_ioremap_resource(pdev, 0);
++
 +	if (ctx->soc->has_glue)
 +		ctx->base = devm_platform_ioremap_resource_byname(pdev, "dsi");
 +	else
@@ -1223,7 +1691,7 @@ index 23b0e1d..ad3c50b 100644
  	if (IS_ERR(ctx->base)) {
  		drm_err(dsi->drm, "failed to map dsi host registers\n");
  		return PTR_ERR(ctx->base);
-@@ -914,14 +1026,25 @@ static int sprd_dsi_context_init(struct sprd_dsi *dsi,
+@@ -914,14 +1040,25 @@ static int sprd_dsi_context_init(struct sprd_dsi *dsi,
  		return PTR_ERR(ctx->regmap);
  	}
  
@@ -1255,7 +1723,57 @@ index 23b0e1d..ad3c50b 100644
  
  	return 0;
  }
-@@ -972,6 +1095,14 @@ static int sprd_dsi_host_attach(struct mipi_dsi_host *host,
+@@ -932,31 +1069,38 @@ static int sprd_dsi_bind(struct device *dev, struct device *master, void *data)
+ 	struct sprd_dsi *dsi = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	dev_info(dev, "dsi: component bind start\n");
+ 	dsi->drm = drm;
+ 
+ 	ret = sprd_dsi_encoder_init(dsi, dev);
+-	if (ret)
++	if (ret) {
++		dev_err(dev, "dsi: encoder init failed: %d\n", ret);
+ 		return ret;
++	}
+ 
+ 	ret = sprd_dsi_bridge_init(dsi, dev);
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = sprd_dsi_context_init(dsi, dev);
+-	if (ret)
++	if (ret) {
++		dev_err(dev, "dsi: context init failed: %d\n", ret);
+ 		return ret;
++	}
+ 
++	dev_info(dev, "dsi: component bind done\n");
+ 	return 0;
+ }
+ 
+ static void sprd_dsi_unbind(struct device *dev,
+ 			    struct device *master, void *data)
+ {
+-	struct sprd_dsi *dsi = dev_get_drvdata(dev);
+-
+-	drm_of_panel_bridge_remove(dev->of_node, 1, 0);
+-
+-	drm_encoder_cleanup(&dsi->encoder);
++	/*
++	 * Nothing to undo by hand: the encoder is drmm-managed (cleaned up with the
++	 * drm_device) and the panel bridge comes from devm_drm_of_get_bridge().
++	 * The old drm_of_panel_bridge_remove() + drm_encoder_cleanup() here freed both twice.
++	 */
++	dev_info(dev, "dsi: component unbind\n");
+ }
+ 
+ static const struct component_ops dsi_component_ops = {
+@@ -969,9 +1113,20 @@ static int sprd_dsi_host_attach(struct mipi_dsi_host *host,
+ {
+ 	struct sprd_dsi *dsi = host_to_dsi(host);
+ 	struct dsi_context *ctx = &dsi->ctx;
++	int ret;
  
  	dsi->slave = slave;
  
@@ -1264,13 +1782,39 @@ index 23b0e1d..ad3c50b 100644
 +	ctx->lp_rate_khz = slave->lp_rate >= 10000000 ? slave->lp_rate / 1000 : slave->lp_rate;
 +	if (!ctx->lp_rate_khz)
 +		ctx->lp_rate_khz = 20000;	/* 20 MHz escape clock (vendor default) */
-+	if (!ctx->hs_rate_khz)
-+		return dev_err_probe(host->dev, -EINVAL, "panel did not set hs_rate\n");
++	if (!ctx->hs_rate_khz) {
++		dev_err(host->dev, "dsi: panel did not set hs_rate\n");
++		return -EINVAL;
++	}
 +
  	if (slave->mode_flags & MIPI_DSI_MODE_VIDEO)
  		ctx->work_mode = DSI_MODE_VIDEO;
  	else
-@@ -1001,6 +1132,10 @@ static ssize_t sprd_dsi_host_transfer(struct mipi_dsi_host *host,
+@@ -984,12 +1139,22 @@ static int sprd_dsi_host_attach(struct mipi_dsi_host *host,
+ 	else
+ 		ctx->burst_mode = VIDEO_NON_BURST_WITH_SYNC_EVENTS;
+ 
+-	return component_add(host->dev, &dsi_component_ops);
++	dev_info(host->dev, "dsi: host attach %s: %u lanes, fmt %d, flags 0x%lx, hs %u kHz, lp %u kHz\n",
++		 dev_name(&slave->dev), slave->lanes, slave->format, slave->mode_flags,
++		 ctx->hs_rate_khz, ctx->lp_rate_khz);
++
++	ret = component_add(host->dev, &dsi_component_ops);
++	if (ret)
++		dev_err(host->dev, "dsi: component_add failed: %d\n", ret);
++	else
++		dev_info(host->dev, "dsi: component added\n");
++	return ret;
+ }
+ 
+ static int sprd_dsi_host_detach(struct mipi_dsi_host *host,
+ 				struct mipi_dsi_device *slave)
+ {
++	dev_info(host->dev, "dsi: host detach %s\n", dev_name(&slave->dev));
+ 	component_del(host->dev, &dsi_component_ops);
+ 
+ 	return 0;
+@@ -1001,6 +1166,10 @@ static ssize_t sprd_dsi_host_transfer(struct mipi_dsi_host *host,
  	struct sprd_dsi *dsi = host_to_dsi(host);
  	const u8 *tx_buf = msg->tx_buf;
  
@@ -1281,7 +1825,7 @@ index 23b0e1d..ad3c50b 100644
  	if (msg->rx_buf && msg->rx_len) {
  		u8 lsb = (msg->tx_len > 0) ? tx_buf[0] : 0;
  		u8 msb = (msg->tx_len > 1) ? tx_buf[1] : 0;
-@@ -1022,8 +1157,34 @@ static const struct mipi_dsi_host_ops sprd_dsi_host_ops = {
+@@ -1022,8 +1191,34 @@ static const struct mipi_dsi_host_ops sprd_dsi_host_ops = {
  	.transfer = sprd_dsi_host_transfer,
  };
  
@@ -1317,6 +1861,28 @@ index 23b0e1d..ad3c50b 100644
  	{ /* sentinel */ },
  };
  
+@@ -1031,6 +1226,7 @@ static int sprd_dsi_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct sprd_dsi *dsi;
++	int ret;
+ 
+ 	dsi = devm_kzalloc(dev, sizeof(*dsi), GFP_KERNEL);
+ 	if (!dsi)
+@@ -1041,7 +1237,12 @@ static int sprd_dsi_probe(struct platform_device *pdev)
+ 	dsi->host.ops = &sprd_dsi_host_ops;
+ 	dsi->host.dev = dev;
+ 
+-	return mipi_dsi_host_register(&dsi->host);
++	ret = mipi_dsi_host_register(&dsi->host);
++	if (ret)
++		dev_err(dev, "dsi: mipi_dsi_host_register failed: %d\n", ret);
++	else
++		dev_info(dev, "dsi: probed, DSI host registered (component added on panel attach)\n");
++	return ret;
+ }
+ 
+ static void sprd_dsi_remove(struct platform_device *pdev)
 diff --git a/drivers/gpu/drm/sprd/sprd_dsi.h b/drivers/gpu/drm/sprd/sprd_dsi.h
 index d858ebb..37a164a 100644
 --- a/drivers/gpu/drm/sprd/sprd_dsi.h

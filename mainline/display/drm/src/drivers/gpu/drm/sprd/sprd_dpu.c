@@ -6,7 +6,9 @@
 #include <linux/component.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
@@ -50,6 +52,11 @@
 #define REG_DPU_INT_EN		0x1E0
 #define REG_DPU_INT_CLR		0x1E4
 #define REG_DPU_INT_STS		0x1E8
+#define REG_DPU_INT_RAW		0x1EC
+/* dpu-r4p0: IOMMU-VAU interrupts share the DPU irq line (vendor dpu_r4p0.c dpu_isr) */
+#define REG_MMU_INT_EN		0x8A0
+#define REG_MMU_INT_CLR		0x8A4
+#define REG_MMU_INT_STS		0x8A8
 
 /* r4p0 only */
 #define REG_WB_CTRL		0x1B4
@@ -137,6 +144,36 @@ struct sprd_plane {
 	struct drm_plane base;
 };
 
+/*
+ * Test 73: with the irq requested, CPU0 got stuck in irq/softirq right after the
+ * first modeset (rcu stalls, no userspace). The old kernel leaves MMU_INT_EN = 0xff,
+ * and with the VAU in VA-out-of-range bypass every fetch raises VAOR, which nobody
+ * cleared -> level irq storm. Default for now: no irq at all, poll INT_RAW, no vblank.
+ * sprd_dpu.irq_off=0 on the kernel command line brings the irq back (with the MMU
+ * clear and a storm guard).
+ */
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "sprd_dpu."
+bool sprd_dpu_irq_off = true;
+module_param_named(irq_off, sprd_dpu_irq_off, bool, 0444);
+MODULE_PARM_DESC(irq_off, "1 = no DPU irq: poll INT_RAW, no vblank irq (default 1)");
+
+#define DPU_IRQ_STORM_LIMIT	10000	/* irqs per second */
+
+/* polled wait for an INT_RAW bit (raw latches even with INT_EN = 0, see gta8-disp.c) */
+static int dpu_poll_raw(struct sprd_dpu *dpu, u32 bit, const char *what)
+{
+	struct dpu_context *ctx = &dpu->ctx;
+	u32 val;
+	int ret;
+
+	ret = readl_poll_timeout(ctx->base + REG_DPU_INT_RAW, val, val & bit, 50, 500000);
+	writel(bit, ctx->base + REG_DPU_INT_CLR);
+	if (ret)
+		drm_err(dpu->drm, "dpu poll for %s time out (raw 0x%x)\n", what, val);
+	return ret;
+}
+
 static int dpu_wait_stop_done(struct sprd_dpu *dpu)
 {
 	struct dpu_context *ctx = &dpu->ctx;
@@ -144,6 +181,11 @@ static int dpu_wait_stop_done(struct sprd_dpu *dpu)
 
 	if (ctx->stopped)
 		return 0;
+
+	if (ctx->irq_poll) {
+		ctx->stopped = true;
+		return dpu_poll_raw(dpu, BIT_DPU_INT_DONE, "stop done");
+	}
 
 	rc = wait_event_interruptible_timeout(ctx->wait_queue, ctx->evt_stop,
 					      msecs_to_jiffies(500));
@@ -163,6 +205,9 @@ static int dpu_wait_update_done(struct sprd_dpu *dpu)
 {
 	struct dpu_context *ctx = &dpu->ctx;
 	int rc;
+
+	if (ctx->irq_poll)
+		return dpu_poll_raw(dpu, BIT_DPU_INT_UPDATE_DONE, "reg update done");
 
 	ctx->evt_update = false;
 
@@ -401,11 +446,14 @@ static void sprd_dpu_flip(struct sprd_dpu *dpu)
 	/* update trigger and wait */
 	if (ctx->if_type == SPRD_DPU_IF_DPI) {
 		if (!ctx->stopped) {
+			if (ctx->irq_poll)	/* drop a stale latched UPDATE_DONE */
+				writel(BIT_DPU_INT_UPDATE_DONE, ctx->base + REG_DPU_INT_CLR);
 			dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_REG_UPDATE);
 			dpu_wait_update_done(dpu);
 		}
 
-		dpu_reg_set(ctx, REG_DPU_INT_EN, BIT_DPU_INT_ERR);
+		if (!ctx->irq_poll)
+			dpu_reg_set(ctx, REG_DPU_INT_EN, BIT_DPU_INT_ERR);
 	} else if (ctx->if_type == SPRD_DPU_IF_EDPI) {
 		dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_RUN);
 
@@ -439,11 +487,18 @@ static void sprd_dpu_init_r4p0(struct sprd_dpu *dpu)
 	for (i = 0; i < DPU_R4P0_MAX_LAYERS; i++)
 		layer_reg_wr(ctx, REG_LAY_CTRL, 0x00, i);
 	writel(0xffff, ctx->base + REG_DPU_INT_CLR);
+	/* VAU is bypassed: its VA-out-of-range irqs must stay off (old kernel: 0xff) */
+	writel(0x00, ctx->base + REG_MMU_INT_EN);
+	writel(0xff, ctx->base + REG_MMU_INT_CLR);
 
 	/* r4p0 ENABLES the DPI halt for the Unisoc DSI host (r2p0 clears it), no ext TE */
 	dpu_reg_clr(ctx, REG_DPI_CTRL, BIT_DPU_EDPI_TE_EN | BIT_DPU_EDPI_FROM_EXTERNAL_PAD);
 	dpu_reg_set(ctx, REG_DPI_CTRL, BIT_DPU_DPI_HALT_EN);
 
+	if (ctx->irq_poll) {
+		writel(0x00, ctx->base + REG_DPU_INT_EN);
+		return;
+	}
 	writel(BIT_DPU_INT_DONE | BIT_DPU_INT_ERR | BIT_DPU_INT_UPDATE_DONE |
 	       BIT_DPU_INT_VSYNC, ctx->base + REG_DPU_INT_EN);
 }
@@ -629,7 +684,7 @@ static const struct drm_plane_helper_funcs sprd_plane_helper_funcs = {
 static const struct drm_plane_funcs sprd_plane_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane	= drm_atomic_helper_disable_plane,
-	.destroy = drm_plane_cleanup,
+	/* no .destroy: drmm_universal_plane_alloc() cleans up (and WARNs/-EINVAL if set) */
 	.reset = drm_atomic_helper_plane_reset,
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
@@ -680,6 +735,8 @@ static void sprd_crtc_mode_set_nofb(struct drm_crtc *crtc)
 	 * mode_set (DSI/D-PHY bring-up) and before any other DPU register access
 	 * of the commit. After the reset the DPU is stopped until sprd_dpu_run().
 	 */
+	drm_info(dpu->drm, "dpu: mode_set_nofb %dx%d pclk %d kHz\n",
+		 mode->hdisplay, mode->vdisplay, mode->clock);
 	if (dpu->ctx.soc->has_glue) {
 		sprd_ums512_glue(&dpu->ctx.glue, UMS512_GLUE_DPU_ON);
 		dpu->ctx.stopped = true;
@@ -703,9 +760,12 @@ static void sprd_crtc_atomic_enable(struct drm_crtc *crtc,
 {
 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
 
+	drm_info(dpu->drm, "dpu: crtc atomic_enable (%s)\n",
+		 dpu->ctx.irq_poll ? "polled, no irq" : "irq");
 	sprd_dpu_init(dpu);
 
-	drm_crtc_vblank_on(&dpu->base);
+	if (drm_dev_has_vblank(dpu->drm))
+		drm_crtc_vblank_on(&dpu->base);
 }
 
 static void sprd_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -714,7 +774,9 @@ static void sprd_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
 	struct drm_device *drm = dpu->base.dev;
 
-	drm_crtc_vblank_off(&dpu->base);
+	drm_info(dpu->drm, "dpu: crtc atomic_disable\n");
+	if (drm_dev_has_vblank(dpu->drm))
+		drm_crtc_vblank_off(&dpu->base);
 
 	sprd_dpu_fini(dpu);
 
@@ -766,8 +828,8 @@ static const struct drm_crtc_helper_funcs sprd_crtc_helper_funcs = {
 	.atomic_disable	= sprd_crtc_atomic_disable,
 };
 
+/* no .destroy: drmm_crtc_alloc_with_planes() cleans up (and rejects .destroy) */
 static const struct drm_crtc_funcs sprd_crtc_funcs = {
-	.destroy	= drm_crtc_cleanup,
 	.set_config	= drm_atomic_helper_set_config,
 	.page_flip	= drm_atomic_helper_page_flip,
 	.reset		= drm_atomic_helper_crtc_reset,
@@ -811,7 +873,42 @@ static irqreturn_t sprd_dpu_isr(int irq, void *data)
 {
 	struct sprd_dpu *dpu = data;
 	struct dpu_context *ctx = &dpu->ctx;
-	u32 reg_val, int_mask = 0;
+	u32 reg_val, int_mask = 0, mmu_val = 0;
+
+	/* storm guard: > DPU_IRQ_STORM_LIMIT irqs in 1 s -> mask everything, fall back to polling */
+	if (time_after(jiffies, ctx->irq_window + HZ)) {
+		ctx->irq_window = jiffies;
+		ctx->irq_count = 0;
+	}
+	if (++ctx->irq_count > DPU_IRQ_STORM_LIMIT) {
+		pr_err("sprd-dpu: IRQ STORM (> %d/s): int_en 0x%x sts 0x%x raw 0x%x mmu_en 0x%x mmu_sts 0x%x -> irq disabled, polling\n",
+		       DPU_IRQ_STORM_LIMIT, readl(ctx->base + REG_DPU_INT_EN),
+		       readl(ctx->base + REG_DPU_INT_STS), readl(ctx->base + REG_DPU_INT_RAW),
+		       ctx->soc->r4p0 ? readl(ctx->base + REG_MMU_INT_EN) : 0,
+		       ctx->soc->r4p0 ? readl(ctx->base + REG_MMU_INT_STS) : 0);
+		writel(0x00, ctx->base + REG_DPU_INT_EN);
+		writel(0xffff, ctx->base + REG_DPU_INT_CLR);
+		if (ctx->soc->r4p0) {
+			writel(0x00, ctx->base + REG_MMU_INT_EN);
+			writel(0xff, ctx->base + REG_MMU_INT_CLR);
+		}
+		ctx->irq_poll = true;
+		disable_irq_nosync(irq);
+		/* wake any waiter; it times out and the next wait polls */
+		ctx->evt_update = true;
+		ctx->evt_stop = true;
+		wake_up_interruptible_all(&ctx->wait_queue);
+		return IRQ_HANDLED;
+	}
+
+	if (ctx->soc->r4p0) {
+		mmu_val = readl(ctx->base + REG_MMU_INT_STS);
+		if (mmu_val) {
+			writel(mmu_val, ctx->base + REG_MMU_INT_CLR);
+			dpu_reg_clr(ctx, REG_MMU_INT_EN, mmu_val);
+			pr_warn_ratelimited("sprd-dpu: mmu int 0x%x cleared + masked\n", mmu_val);
+		}
+	}
 
 	reg_val = readl(ctx->base + REG_DPU_INT_STS);
 
@@ -833,7 +930,7 @@ static irqreturn_t sprd_dpu_isr(int irq, void *data)
 		wake_up_interruptible_all(&ctx->wait_queue);
 	}
 
-	if (reg_val & BIT_DPU_INT_VSYNC)
+	if ((reg_val & BIT_DPU_INT_VSYNC) && drm_dev_has_vblank(dpu->drm))
 		drm_crtc_handle_vblank(&dpu->base);
 
 	writel(reg_val, ctx->base + REG_DPU_INT_CLR);
@@ -860,13 +957,17 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
 	}
 
 	ctx->irq = platform_get_irq(pdev, 0);
-	if (ctx->irq < 0)
+	if (ctx->irq < 0) {
+		dev_err(dev, "dpu: no irq: %d\n", ctx->irq);
 		return ctx->irq;
+	}
 
 	if (ctx->soc->has_glue) {
 		ret = sprd_ums512_glue_map(dev, &ctx->glue);
-		if (ret)
+		if (ret) {
+			dev_err(dev, "dpu: glue register map failed: %d\n", ret);
 			return ret;
+		}
 		/* registers are only reachable with dispc-eb on (old kernel may have gated it) */
 		sprd_ums512_glue(&ctx->glue, UMS512_GLUE_DPU_ON);
 		ctx->stopped = true;
@@ -875,15 +976,33 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
 	/* disable and clear interrupts before register dpu IRQ. */
 	writel(0x00, ctx->base + REG_DPU_INT_EN);
 	writel(ctx->soc->r4p0 ? 0xffff : 0xff, ctx->base + REG_DPU_INT_CLR);
+	if (ctx->soc->r4p0) {
+		dev_info(dev, "dpu: old mmu_int_en 0x%x mmu_sts 0x%x int_raw 0x%x -> masked\n",
+			 readl(ctx->base + REG_MMU_INT_EN), readl(ctx->base + REG_MMU_INT_STS),
+			 readl(ctx->base + REG_DPU_INT_RAW));
+		writel(0x00, ctx->base + REG_MMU_INT_EN);
+		writel(0xff, ctx->base + REG_MMU_INT_CLR);
+	}
+
+	init_waitqueue_head(&ctx->wait_queue);
+	ctx->irq_window = jiffies;
+
+	if (sprd_dpu_irq_off) {
+		ctx->irq_poll = true;
+		dev_info(dev, "dpu: irq_off=1: irq %d NOT requested, polling INT_RAW, no vblank irq\n",
+			 ctx->irq);
+		return 0;
+	}
 
 	ret = devm_request_irq(dev, ctx->irq, sprd_dpu_isr,
 			       IRQF_TRIGGER_NONE, "DPU", dpu);
 	if (ret) {
-		dev_err(dev, "failed to register dpu irq handler\n");
+		dev_err(dev, "failed to register dpu irq handler: %d\n", ret);
 		return ret;
 	}
 
-	init_waitqueue_head(&ctx->wait_queue);
+	dev_info(dev, "dpu: context ready, irq %d, reg 0x00 = 0x%08x\n", ctx->irq,
+		 readl(ctx->base + 0x00));
 
 	return 0;
 }
@@ -896,25 +1015,36 @@ static int sprd_dpu_bind(struct device *dev, struct device *master, void *data)
 	struct sprd_plane *plane;
 	int ret;
 
-	if (!soc)
+	dev_info(dev, "dpu: component bind start\n");
+	if (!soc) {
+		dev_err(dev, "dpu: no match data\n");
 		return -ENODEV;
+	}
 
 	plane = sprd_planes_init(drm, soc->num_planes);
-	if (IS_ERR(plane))
+	if (IS_ERR(plane)) {
+		dev_err(dev, "dpu: planes init failed: %ld\n", PTR_ERR(plane));
 		return PTR_ERR(plane);
+	}
 
 	dpu = sprd_crtc_init(drm, &plane->base, dev);
-	if (IS_ERR(dpu))
+	if (IS_ERR(dpu)) {
+		dev_err(dev, "dpu: crtc init failed: %ld\n", PTR_ERR(dpu));
 		return PTR_ERR(dpu);
+	}
 
 	dpu->drm = drm;
 	dpu->ctx.soc = soc;
 	dev_set_drvdata(dev, dpu);
 
 	ret = sprd_dpu_context_init(dpu, dev);
-	if (ret)
+	if (ret) {
+		dev_err(dev, "dpu: context init failed: %d\n", ret);
 		return ret;
+	}
 
+	dev_info(dev, "dpu: component bind done (crtc %u, port %pOF)\n",
+		 drm_crtc_index(&dpu->base), dpu->base.port);
 	return 0;
 }
 
@@ -943,7 +1073,13 @@ MODULE_DEVICE_TABLE(of, dpu_match_table);
 
 static int sprd_dpu_probe(struct platform_device *pdev)
 {
-	return component_add(&pdev->dev, &dpu_component_ops);
+	int ret = component_add(&pdev->dev, &dpu_component_ops);
+
+	if (ret)
+		dev_err(&pdev->dev, "dpu: component_add failed: %d\n", ret);
+	else
+		dev_info(&pdev->dev, "dpu: probed, component added\n");
+	return ret;
 }
 
 static void sprd_dpu_remove(struct platform_device *pdev)

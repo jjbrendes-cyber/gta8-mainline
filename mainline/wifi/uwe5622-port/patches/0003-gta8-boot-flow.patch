@@ -1,18 +1,32 @@
-uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config, mem_pd before ready, ext data irq, device_initcall
+uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config, mem_pd before ready, ext data irq, device_initcall; uwe_bsp probe check + readiness API, no NULL deref when not probed (test 68)
 
 --- a/unisocwcn/platform/wcn_boot.c
 +++ b/unisocwcn/platform/wcn_boot.c
-@@ -55,6 +55,9 @@
+@@ -55,6 +55,14 @@
  #include "wcn_procfs.h"
  #include "mdbg_type.h"
  #include "wcn_glb_reg.h"
 +#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
 +#include "gta8_board.h"
++/* test 68: the RK flavor's flags leaked in and uwe_bsp was never probed */
++#if defined(CONFIG_WCN_PARSE_DTS) || defined(CONFIG_RK_BOARD) || \
++	defined(CONFIG_SDIO_INBAND_INT) || defined(CONFIG_CHECK_DRIVER_BY_CHIPID)
++#error "uwe5622 GTA8: RK/AW board flags mixed in (WCN_PARSE_DTS etc.)"
++#endif
 +#endif
  #include "wcn_glb.h"
  
  #if defined(CONFIG_STACKPROTECTOR) && defined(CONFIG_STACKPROTECTOR_PER_TASK)
-@@ -1041,6 +1044,10 @@
+@@ -305,6 +313,8 @@
+ 
+ struct marlin_device *marlin_dev;
+ struct sprdwcn_gnss_ops *gnss_ops;
++/* marlin_probe() ran to the end (proc_fs/loopcheck/bus set up) */
++static bool marlin_probe_done;
+ 
+ /* int_ap is a gpio_desc pointer on 7.1+ and a legacy gpio number (0 or a
+  * negative errno when absent) before that; hide the difference from callers.
+@@ -1041,6 +1051,10 @@
  #ifdef CONFIG_AW_BOARD
  	marlin_dev->is_btwf_in_sysfs = 1;
  #endif
@@ -23,7 +37,7 @@ uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config,
  
  #ifdef CONFIG_WCN_DOWNLOAD_FIRMWARE_FROM_HEX
  
-@@ -1798,6 +1805,10 @@
+@@ -1798,6 +1812,10 @@
  #endif
  #else
  	marlin_dev->int_ap = 0;
@@ -34,7 +48,7 @@ uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config,
  #endif
  
  #ifdef CONFIG_WCN_PARSE_DTS
-@@ -2162,7 +2173,7 @@
+@@ -2162,7 +2180,7 @@
  	//complete(&marlin_dev->download_done);
  }
  
@@ -43,7 +57,7 @@ uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config,
  static void marlin_send_sdio_config_to_cp_vendor(void)
  {
  	union wcn_sdiohal_config sdio_cfg = {0};
-@@ -2412,7 +2423,26 @@
+@@ -2412,7 +2430,26 @@
  				return ret;
  			}
  #endif
@@ -71,7 +85,7 @@ uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config,
  			/*write sdio config to cp*/
  			ret = marlin_send_sdio_config_to_cp();
  			if (ret < 0) {
-@@ -2681,7 +2711,11 @@
+@@ -2681,7 +2718,11 @@
  #endif
  		else
  			msleep(20);
@@ -83,7 +97,7 @@ uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config,
  			return -1;
  	} while (i);
  
-@@ -3260,8 +3294,24 @@
+@@ -3260,8 +3301,24 @@
  
  	if (btwifi_download_firmware() == 0 &&
  		marlin_start_run() == 0) {
@@ -108,7 +122,7 @@ uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config,
  		/* check_cp_ready must be in front of mem_pd_save_bin,
  		 * save bin task is scheduled after verify.
  		 */
-@@ -3272,6 +3322,7 @@
+@@ -3272,6 +3329,7 @@
  #ifdef CONFIG_MEM_PD
  		mem_pd_save_bin();
  #endif
@@ -116,7 +130,7 @@ uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config,
  #ifdef CONFIG_CPLOG_DEBUG
  		wcn_debug_init();
  #endif
-@@ -3412,6 +3463,10 @@
+@@ -3412,6 +3470,10 @@
  	chip_reset_release(1);
  	marlin_analog_power_enable(true);
  	wifipa_enable(1);
@@ -127,7 +141,7 @@ uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config,
  	sprdwcn_bus_driver_register();
  
  
-@@ -3448,6 +3503,9 @@
+@@ -3448,6 +3510,9 @@
  	marlin_chip_en(false, false);
  	marlin_digital_power_enable(false);
  	marlin_analog_power_enable(false);
@@ -137,9 +151,118 @@ uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config,
  	chip_reset_release(0);
  	marlin_dev->wifi_need_download_ini_flag = 0;
  	marlin_dev->power_state = 0;
-@@ -4388,7 +4446,8 @@
+@@ -4005,6 +4070,12 @@
+ 
+ int start_marlin(u32 subsys)
+ {
++	/* test 68: called with uwe_bsp never probed -> NULL deref, not an error */
++	if (!marlin_dev || !marlin_probe_done) {
++		WCN_ERR("%s [%s]: uwe_bsp (marlin) not probed, refusing\n",
++			__func__, strno(subsys));
++		return -ENODEV;
++	}
+ #ifdef CONFIG_WCN_PCIE
+ 	WCN_INFO("%s [%s],power_status=%ld\n", __func__, strno(subsys),
+ 		 marlin_dev->power_state);
+@@ -4051,6 +4122,11 @@
+ 
+ int stop_marlin(u32 subsys)
+ {
++	if (!marlin_dev || !marlin_probe_done) {
++		WCN_ERR("%s [%s]: uwe_bsp (marlin) not probed\n",
++			__func__, strno(subsys));
++		return -ENODEV;
++	}
+ #ifndef CONFIG_WCN_PCIE
+ 	if (sprdwcn_bus_get_carddump_status() != 0) {
+ 		WCN_ERR("%s SDIO card dump\n", __func__);
+@@ -4184,17 +4260,57 @@
+ 	}
+ #endif
+ 
++	marlin_probe_done = true;
+ 	WCN_INFO("marlin_probe ok!\n");
+ 
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++/*
++ * Called by sprdwl (wl_core.c gta8_wlan_start_work) before it adds the
++ * unisoc_wifi device, whose probe calls start_marlin() at once.
++ * 0 = uwe_bsp probed and SDIO function 1 of the chip enumerated on sdio1
++ * (sdiohal binds it inside start_marlin -> chip_power_on, by design).
++ * -EPROBE_DEFER = not yet; log says which part is missing when @verbose.
++ */
++int marlin_gta8_wifi_ready(bool verbose)
++{
++	char func[32] = "";
++	char drv[32] = "";
++	int ret;
++
++	if (!marlin_dev || !marlin_probe_done) {
++		if (verbose)
++			WCN_ERR("gta8: uwe_bsp not probed yet (marlin_dev %s)\n",
++				marlin_dev ? "set" : "NULL");
++		return -EPROBE_DEFER;
++	}
++	ret = gta8_wcn_find_sdio_func(func, sizeof(func), drv, sizeof(drv),
++				      verbose);
++	if (ret) {
++		if (verbose)
++			WCN_ERR("gta8: no SDIO function 1 on the wcn host yet (%d)\n",
++				ret);
++		return -EPROBE_DEFER;
++	}
++	WCN_INFO("gta8: ready: uwe_bsp probed, sdio func %s, driver %s\n",
++		 func, drv[0] ? drv : "(none, sdiohal binds at power on)");
++	if (drv[0] && strcmp(drv, "sdiohal"))
++		WCN_ERR("gta8: %s is bound to '%s' - another WCN driver is built in?\n",
++			func, drv);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(marlin_gta8_wifi_ready);
++#endif
++
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+ static void marlin_remove(struct platform_device *pdev)
+ #else
+ static int marlin_remove(struct platform_device *pdev)
+ #endif
+ {
++	marlin_probe_done = false;
+ #if (defined(CONFIG_BT_WAKE_HOST_EN) && defined(CONFIG_AW_BOARD))
+ 	marlin_unregistsr_bt_wake();
+ #endif
+@@ -4381,14 +4497,34 @@
+ 
+ static int __init marlin_init(void)
+ {
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++	int dret, ret;
++
++	WCN_INFO("marlin_init entry! (gta8: no DT node, self-registered uwe_bsp)\n");
++	dret = platform_device_register(&uwe_device);
++	if (dret)
++		WCN_ERR("gta8: register uwe_bsp device failed: %d\n", dret);
++	ret = platform_driver_register(&marlin_driver);
++	if (ret)
++		WCN_ERR("gta8: register uwe_bsp driver failed: %d\n", ret);
++	/* built in, no fwnode -> probe is synchronous: check it ran */
++	if (!marlin_probe_done)
++		WCN_ERR("gta8: uwe_bsp NOT probed after init (dev %d drv %d) - Wi-Fi start will wait/fail\n",
++			dret, ret);
++	else
++		WCN_INFO("gta8: uwe_bsp probed (marlin_dev set)\n");
++	return ret;
++#else
+ 	WCN_INFO("marlin_init entry!\n");
+ 
+ #ifndef CONFIG_WCN_PARSE_DTS
+ 	platform_device_register(&uwe_device);
  #endif
  	return platform_driver_register(&marlin_driver);
++#endif
  }
 -#ifdef CONFIG_WCN_BSP_DRIVER_BUILDIN
 +#if defined(CONFIG_WCN_BSP_DRIVER_BUILDIN) && \
@@ -176,4 +299,30 @@ uwe5622: GTA8 boot flow = Samsung vendor: PMIC on, tsx_dac u16 + no sdio_config,
 +#endif
  #else
  		p_data->gpio_num = 0;
+ #endif
+--- a/unisocwcn/platform/wcn_procfs.c
++++ b/unisocwcn/platform/wcn_procfs.c
+@@ -1246,6 +1246,11 @@
+ 
+ int get_loopcheck_status(void)
+ {
++	/* test 68: NULL when marlin_probe() (proc_fs_init) never ran */
++	if (!mdbg_proc) {
++		WCN_ERR("%s: mdbg_proc NULL, uwe_bsp not probed\n", __func__);
++		return -ENODEV;
++	}
+ 	return mdbg_proc->fail_count;
+ }
+ 
+--- a/unisocwcn/include/marlin_platform.h
++++ b/unisocwcn/include/marlin_platform.h
+@@ -127,4 +127,9 @@
+ /* -Wmissing-prototypes: cross-file declarations */
+ int chip_power_on(int subsys);
+ 
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++/* 0: uwe_bsp probed + SDIO func 1 enumerated; -EPROBE_DEFER: not yet */
++int marlin_gta8_wifi_ready(bool verbose);
++#endif
++
  #endif

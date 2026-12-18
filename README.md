@@ -5,9 +5,10 @@
 The Samsung Galaxy Tab A8 (Wi-Fi model, SM-X200, Unisoc T618 / UMS512) was only ever meant to run Android.
 This project gets it running **mainline Linux 7.3.9 with its own drivers**, and on Dec 17, 2026 it booted
 **Alpine Linux with a sway touch desktop**: on-screen keyboard, terminal, and a status bar fed by our own
-battery and USB drivers. (It's sideways for now; the panel is natively portrait.)
+battery and USB drivers. The same evening the desktop was rendering on the Mali GPU through panfrost and the
+tablet was on home Wi-Fi with its own Wi-Fi driver. (The desktop runs upright for now; landscape is next.)
 
-**Work in progress, roughly 40% of the way to a daily-usable tablet.**
+**Work in progress, roughly 55% of the way to a daily-usable tablet.**
 
 ![The mainline kernel's boot log printed on the panel over the display driver's color-bar test pattern](docs/boot-console.jpg)
 
@@ -22,11 +23,12 @@ battery and USB drivers. (It's sideways for now; the panel is natively portrait.
 | eMMC storage | works, kept **read-only on purpose** while testing |
 | Battery / fuel gauge | works (reads `current_avg`; `current_now` reports bogus values on this PMIC) |
 | Buttons (power, volume) | work |
-| Display (MIPI DSI panel) | lit and showing the desktop; full DRM driver (DPU/DSI) in progress, rotation next |
-| Touch (Himax HX83102E over SPI) | works, typing on the on-screen keyboard |
-| GPU (Mali-G52, panfrost) | driver comes up; first render test froze, being fixed |
-| Wi-Fi / Bluetooth (Unisoc Marlin3 / UWE5622) | chip firmware boots; data path in progress |
-| Alpine Linux + sway desktop | runs, entirely from RAM |
+| Display (MIPI DSI panel) | shows the desktop through the boot framebuffer; our full DRM driver (DPU/DSI) brings the whole pipeline up, then locks up, being fixed |
+| Touch (Himax HX83102E over SPI) | works with the desktop upright; landscape mapping next |
+| GPU (Mali-G52, panfrost + Mesa) | works: OpenGL ES 3.1, and sway renders the desktop on it |
+| Wi-Fi (Unisoc Marlin3, port of Armbian's uwe5622 driver) | works: scans, joins a WPA network on 5 GHz, gets an address, internet. A `wifi` command in Alpine sets it up (password kept in RAM only) |
+| Bluetooth (same chip) | not started |
+| Alpine Linux + sway desktop | runs entirely from RAM, GPU-rendered, online over Wi-Fi |
 | Booting mainline straight from power-on (no kexec) | not yet |
 
 ## How it works
@@ -63,7 +65,8 @@ battery and USB drivers. (It's sideways for now; the panel is natively portrait.
 ## What's not included
 
 - **Samsung firmware, boot images and the Wi-Fi/BT firmware** (`wcnmodem`). They're Samsung's and Unisoc's, not ours
-  to share. Pull them from your own tablet (the Wi-Fi firmware lives in the `wcnmodem` partition).
+  to share. Pull them from your own tablet: the Wi-Fi firmware lives in the `wcnmodem` partition, the Wi-Fi
+  board config is `/vendor/etc/wifi_board_config.ini`, and the touch firmware comes from the vendor partition too.
 - **A device tree dump of the live device.** It contains the tablet's serial number. Make your own from
   `/sys/firmware/fdt` or `/sys/firmware/devicetree/base` on your tablet.
 - **Personal setup.** Paths and addresses in the scripts are placeholders (`/path/to/gta8-mainline`,

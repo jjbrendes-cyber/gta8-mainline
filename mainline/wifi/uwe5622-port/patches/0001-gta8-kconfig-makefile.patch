@@ -1,11 +1,19 @@
-uwe5622: GTA8 (Unisoc UMS512, Galaxy Tab A8) board flavor: Kconfig + Makefiles
+uwe5622: GTA8 (Unisoc UMS512, Galaxy Tab A8) board flavor: Kconfig + Makefiles (exclusive: no RK/AW flavor on ARCH_SPRD)
 
 --- a/Kconfig
 +++ b/Kconfig
-@@ -3,6 +3,7 @@
- 	select AW_WIFI_DEVICE_UWE5622 if ARCH_SUNXI
- 	select AW_BIND_VERIFY if ARCH_SUNXI
- 	select RK_WIFI_DEVICE_UWE5622 if ARCH_ROCKCHIP
+@@ -1,8 +1,12 @@
+ config SPARD_WLAN_SUPPORT
+ 	bool "Unisoc wireless Support"
+-	select AW_WIFI_DEVICE_UWE5622 if ARCH_SUNXI
+-	select AW_BIND_VERIFY if ARCH_SUNXI
+-	select RK_WIFI_DEVICE_UWE5622 if ARCH_ROCKCHIP
++	# GTA8: a multi-platform arm64 config also has ARCH_SUNXI and
++	# ARCH_ROCKCHIP; their flavors add -DCONFIG_WCN_PARSE_DTS (no
++	# self-registered uwe_bsp device), SDIO_INBAND_INT etc. -> one flavor only.
++	select AW_WIFI_DEVICE_UWE5622 if ARCH_SUNXI && !ARCH_SPRD
++	select AW_BIND_VERIFY if ARCH_SUNXI && !ARCH_SPRD
++	select RK_WIFI_DEVICE_UWE5622 if ARCH_ROCKCHIP && !ARCH_SPRD
 +	select GTA8_WIFI_DEVICE_UWE5622 if ARCH_SPRD
  	help
  	  This is support for spreadtrum wireless chip.
@@ -20,7 +28,23 @@ uwe5622: GTA8 (Unisoc UMS512, Galaxy Tab A8) board flavor: Kconfig + Makefiles
  obj-$(CONFIG_WLAN_UWE5622)    += unisocwifi/
 --- a/unisocwcn/Kconfig
 +++ b/unisocwcn/Kconfig
-@@ -89,6 +89,18 @@
+@@ -73,6 +73,7 @@
+ 
+ config RK_WIFI_DEVICE_UWE5622
+ 	bool "rockchip board Support for uwe5622"
++	depends on !GTA8_WIFI_DEVICE_UWE5622
+ 	default n
+ 	help
+ 	  This is support wcn chip for rockchip board.
+@@ -82,6 +83,7 @@
+ 
+ config AW_WIFI_DEVICE_UWE5622
+ 	bool "allwinner board Support for uwe5622"
++	depends on !GTA8_WIFI_DEVICE_UWE5622
+ 	default n
+ 	help
+ 	  This is support wcn chip for allwinner board.
+@@ -89,6 +91,18 @@
  	  please say "y".
  	  Thanks.
  
@@ -55,7 +79,7 @@ uwe5622: GTA8 (Unisoc UMS512, Galaxy Tab A8) board flavor: Kconfig + Makefiles
  MODULE_NAME := $(BSP_CHIP_ID)_bsp_$(WCN_HW_TYPE)
  
  ifneq ($(UNISOC_FW_PATH_CONFIG),)
-@@ -332,6 +339,27 @@
+@@ -332,6 +339,34 @@
  endif
  ### ---------- Allwinner end ---------- ###
  
@@ -68,6 +92,13 @@ uwe5622: GTA8 (Unisoc UMS512, Galaxy Tab A8) board flavor: Kconfig + Makefiles
 +# adma-tx/adma-rx, external data IRQ (m2-wakeup-ap, gpio 32), pub int
 +# (m2-to-ap-irq, gpio 94), mem_pd firmware.
 +ifeq ($(CONFIG_GTA8_WIFI_DEVICE_UWE5622),y)
++# Test 68: ARCH_ROCKCHIP/ARCH_SUNXI in the arm64 config also turned on the RK
++# and AW flavors above (WCN_PARSE_DTS -> uwe_bsp never probed, INBAND_INT,
++# CHECK_DRIVER_BY_CHIPID, BT/WL_WAKE_HOST_EN). Kconfig now prevents that;
++# refuse to build a mixed flavor if a stale .config still has them.
++ifneq ($(CONFIG_RK_WIFI_DEVICE_UWE5622)$(CONFIG_RK_WIFI_DEVICE_UWE5621)$(CONFIG_AW_WIFI_DEVICE_UWE5622),)
++$(error uwe5622: GTA8 flavor mixed with RK/AW flavor - disable RK_WIFI_DEVICE_UWE562x/AW_WIFI_DEVICE_UWE5622)
++endif
 +ccflags-y += -DCONFIG_AW_BOARD
 +ccflags-y += -DCONFIG_WCN_POWER_UP_DOWN
 +ccflags-y += -DCONFIG_WCN_LOOPCHECK

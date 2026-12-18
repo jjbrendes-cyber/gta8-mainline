@@ -1,8 +1,8 @@
-uwe5622: gta8_board.c shim: SC2730 WCN rails, pub-int/data GPIOs from DT, wait for initramfs
+uwe5622: gta8_board.c shim: SC2730 WCN rails, pub-int/data GPIOs from DT, wait for initramfs, SDIO func lookup
 
 --- a/unisocwcn/include/gta8_board.h
 +++ b/unisocwcn/include/gta8_board.h
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,40 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * Samsung Galaxy Tab A8 (Unisoc UMS512 + marlin3 lite on sdio1) board shim
@@ -33,10 +33,19 @@ uwe5622: gta8_board.c shim: SC2730 WCN rails, pub-int/data GPIOs from DT, wait f
 +/* Firmware lives in the initramfs: wait until it is unpacked. */
 +void gta8_wcn_wait_rootfs(void);
 +
++/*
++ * SDIO function 1 of the chip on the host that carries the wcn@1 DT node
++ * (sdio1): 0 and its name ("mmc1:8800:1") + bound driver name ("" = none),
++ * or -ENODEV/-EPROBE_DEFER if the host or the card is not there (yet);
++ * @verbose logs which step failed.
++ */
++int gta8_wcn_find_sdio_func(char *name, size_t nlen, char *drv, size_t dlen,
++			    bool verbose);
++
 +#endif
 --- a/unisocwcn/platform/gta8_board.c
 +++ b/unisocwcn/platform/gta8_board.c
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,353 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Samsung Galaxy Tab A8 (SM-X200, Unisoc UMS512) board shim for uwe5622.
@@ -67,7 +76,10 @@ uwe5622: gta8_board.c shim: SC2730 WCN rails, pub-int/data GPIOs from DT, wait f
 +#include <linux/initrd.h>
 +#include <linux/module.h>
 +#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
 +#include <linux/property.h>
++#include <linux/string.h>
 +#include <linux/reboot.h>
 +#include <linux/regmap.h>
 +#include <linux/spi/spi.h>
@@ -104,6 +116,31 @@ uwe5622: gta8_board.c shim: SC2730 WCN rails, pub-int/data GPIOs from DT, wait f
 +#define SC2730_AVDD12_BOUND_WBREQ	0x1ac8	/* 0x1000: set = bound */
 +#define SC2730_AVDD33_BOUND_WBREQ	0x1acc	/* 0x04: set = bound */
 +
++/*
++ * The DT node with @prop: prefer the wcn@1 child of the sdio1 host (our
++ * wifi/dt-snippet.dtsi); test 70 showed another node (e.g. a leftover
++ * vendor marlin node) can come first in a plain of_find_node_with_property().
++ * Returns a referenced node or NULL.
++ */
++static struct device_node *gta8_wcn_node(const char *prop)
++{
++	struct device_node *np, *parent, *first = NULL;
++
++	for_each_node_with_property(np, prop) {
++		parent = of_get_parent(np);
++		if (parent && (of_device_is_compatible(parent, "sprd,sdhci-r11") ||
++			       of_node_name_eq(np, "wcn"))) {
++			of_node_put(parent);
++			of_node_put(first);
++			return np;	/* keeps the loop's reference */
++		}
++		of_node_put(parent);
++		if (!first)
++			first = of_node_get(np);
++	}
++	return first;
++}
++
 +struct gpio_desc *gta8_wcn_get_gpiod(const char *con_id, const char *label)
 +{
 +	char prop[48];
@@ -111,19 +148,21 @@ uwe5622: gta8_board.c shim: SC2730 WCN rails, pub-int/data GPIOs from DT, wait f
 +	struct gpio_desc *desc;
 +
 +	snprintf(prop, sizeof(prop), "%s-gpios", con_id);
-+	np = of_find_node_with_property(NULL, prop);
++	np = gta8_wcn_node(prop);
 +	if (!np) {
 +		pr_info(GTA8_TAG "no DT node with %s\n", prop);
 +		return NULL;
 +	}
 +	desc = fwnode_gpiod_get_index(of_fwnode_handle(np), con_id, 0,
 +				      GPIOD_IN, label);
-+	of_node_put(np);
 +	if (IS_ERR(desc)) {
-+		pr_err(GTA8_TAG "%s: %ld\n", prop, PTR_ERR(desc));
++		pr_err(GTA8_TAG "%pOF %s: %ld\n", np, prop, PTR_ERR(desc));
++		of_node_put(np);
 +		return NULL;
 +	}
-+	pr_info(GTA8_TAG "%s = gpio %d\n", prop, desc_to_gpio(desc));
++	pr_info(GTA8_TAG "%s = gpio %d (from %pOF)\n", prop, desc_to_gpio(desc),
++		np);
++	of_node_put(np);
 +	return desc;
 +}
 +
@@ -262,4 +301,101 @@ uwe5622: gta8_board.c shim: SC2730 WCN rails, pub-int/data GPIOs from DT, wait f
 +void gta8_wcn_wait_rootfs(void)
 +{
 +	wait_for_initramfs();
++}
++
++/*
++ * sdhci platform dev -> "mmcN" (mmc_host class dev) -> "mmcN:RCA" (card)
++ * -> "mmcN:RCA:1" (SDIO func 1). Names only, plain driver-core API
++ * (sdio_bus_type is static in mainline).
++ */
++static int gta8_match_mmc_host(struct device *dev, const void *data)
++{
++	const char *n = dev_name(dev);
++
++	return !strncmp(n, "mmc", 3) && !strchr(n, ':');
++}
++
++static int gta8_match_card(struct device *dev, const void *data)
++{
++	const char *host = data, *n = dev_name(dev);
++	size_t l = strlen(host);
++
++	return !strncmp(n, host, l) && n[l] == ':' && !strchr(n + l + 1, ':');
++}
++
++static int gta8_match_name(struct device *dev, const void *data)
++{
++	return !strcmp(dev_name(dev), data);
++}
++
++#define GTA8_STEP(v, fmt, ...) \
++	do { if (v) pr_err(GTA8_TAG "sdio lookup: " fmt "\n", ##__VA_ARGS__); } while (0)
++
++int gta8_wcn_find_sdio_func(char *name, size_t nlen, char *drv, size_t dlen,
++			    bool verbose)
++{
++	struct device_node *np, *host_np;
++	struct platform_device *pdev;
++	struct device *host, *card, *func;
++	const struct device_driver *d;
++	char want[48];
++
++	name[0] = drv[0] = '\0';
++	np = gta8_wcn_node("m2-wakeup-ap-gpios");
++	if (!np)
++		np = gta8_wcn_node("m2-to-ap-irq-gpios");
++	if (!np) {
++		GTA8_STEP(verbose, "step 1: no DT node with m2-*-gpios");
++		return -ENODEV;
++	}
++	host_np = of_get_parent(np);
++	if (!host_np) {
++		GTA8_STEP(verbose, "step 2: %pOF has no parent", np);
++		of_node_put(np);
++		return -ENODEV;
++	}
++	pdev = of_find_device_by_node(host_np);
++	if (!pdev) {
++		GTA8_STEP(verbose, "step 3: no platform device for %pOF (parent of %pOF)",
++			  host_np, np);
++		of_node_put(host_np);
++		of_node_put(np);
++		return -EPROBE_DEFER;
++	}
++	of_node_put(host_np);
++	of_node_put(np);
++
++	host = device_find_child(&pdev->dev, NULL, gta8_match_mmc_host);
++	if (!host) {
++		GTA8_STEP(verbose, "step 4: %s has no mmcN host child (driver %s)",
++			  dev_name(&pdev->dev),
++			  pdev->dev.driver ? pdev->dev.driver->name : "none");
++		put_device(&pdev->dev);
++		return -EPROBE_DEFER;
++	}
++	put_device(&pdev->dev);
++	card = device_find_child(host, (void *)dev_name(host), gta8_match_card);
++	if (!card) {
++		GTA8_STEP(verbose, "step 5: %s has no %s:RCA card child",
++			  dev_name(host), dev_name(host));
++		put_device(host);
++		return -EPROBE_DEFER;
++	}
++	put_device(host);
++	snprintf(want, sizeof(want), "%s:1", dev_name(card));
++	func = device_find_child(card, want, gta8_match_name);
++	if (!func) {
++		GTA8_STEP(verbose, "step 6: card %s has no child %s", dev_name(card),
++			  want);
++		put_device(card);
++		return -EPROBE_DEFER;
++	}
++	put_device(card);
++
++	strscpy(name, dev_name(func), nlen);
++	d = READ_ONCE(func->driver);
++	if (d)
++		strscpy(drv, d->name, dlen);
++	put_device(func);
++	return 0;
 +}

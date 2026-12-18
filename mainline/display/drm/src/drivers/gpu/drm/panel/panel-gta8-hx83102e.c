@@ -133,6 +133,7 @@ static int gta8_prepare(struct drm_panel *panel)
 	u8 mode = 0;
 	int ret;
 
+	dev_info(&ctx->dsi->dev, "prepare: power + reset, then init commands\n");
 	gpiod_set_value_cansleep(ctx->avdd, 1);		/* sprd,power-vsp-on-delay = 3 */
 	msleep(3);
 	gpiod_set_value_cansleep(ctx->avee, 1);		/* vsn-on-delay 8 + reset-delay-vspn 5 */
@@ -146,6 +147,7 @@ static int gta8_prepare(struct drm_panel *panel)
 
 	ret = gta8_send_init(ctx);
 	if (ret) {
+		dev_err(&ctx->dsi->dev, "prepare: init sequence failed: %d, powering off\n", ret);
 		gta8_power_off(ctx);
 		return ret;
 	}
@@ -165,6 +167,7 @@ static int gta8_disable(struct drm_panel *panel)
 	struct gta8_panel *ctx = to_gta8(panel);
 
 	/* still in video mode with LP commands allowed; the DSI host goes down next */
+	dev_info(&ctx->dsi->dev, "disable: display off + sleep in\n");
 	mipi_dsi_dcs_set_display_off(ctx->dsi);
 	mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
 	msleep(120);
@@ -177,6 +180,7 @@ static int gta8_unprepare(struct drm_panel *panel)
 {
 	struct gta8_panel *ctx = to_gta8(panel);
 
+	dev_info(&ctx->dsi->dev, "unprepare: power off\n");
 	ctx->on = false;
 	gta8_power_off(ctx);
 	return 0;
@@ -208,9 +212,16 @@ static int gta8_bl_update(struct backlight_device *bl)
 	u8 buf[3] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, (v >> 8) & 0x0f, v & 0xff };
 	ssize_t ret;
 
-	if (!ctx->on)
-		return 0;	/* applied by the next enable */
+	if (!ctx->on) {
+		/* applied by the next enable; nothing reaches the panel before prepare */
+		dev_info(&ctx->dsi->dev, "backlight %u stored, panel not prepared yet\n", v);
+		return 0;
+	}
 	ret = gta8_write_typed(ctx, MIPI_DSI_DCS_LONG_WRITE, buf, sizeof(buf));
+	if (ret < 0)
+		dev_err(&ctx->dsi->dev, "backlight DCS 0x51 %u failed: %zd\n", v, ret);
+	else
+		dev_info(&ctx->dsi->dev, "backlight DCS 0x51 = %u sent\n", v);
 	return ret < 0 ? ret : 0;
 }
 
@@ -270,6 +281,9 @@ static int gta8_probe(struct mipi_dsi_device *dsi)
 		drm_panel_remove(&ctx->base);
 		return dev_err_probe(dev, ret, "dsi attach\n");
 	}
+	dev_info(dev, "probed, attached to DSI host (gpios reset %d avdd %d avee %d)\n",
+		 gpiod_get_value_cansleep(ctx->reset), gpiod_get_value_cansleep(ctx->avdd),
+		 gpiod_get_value_cansleep(ctx->avee));
 	return 0;
 }
 

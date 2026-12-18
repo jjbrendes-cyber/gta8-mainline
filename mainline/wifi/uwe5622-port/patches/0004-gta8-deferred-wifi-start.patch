@@ -1,4 +1,4 @@
-uwe5622: GTA8 built-in: add the unisoc_wifi device from a delayed work (gta8_start_delay_ms / gta8_start)
+uwe5622: GTA8 built-in: add the unisoc_wifi device from a delayed work (gta8_start_delay_ms / gta8_start) once uwe_bsp + SDIO card are ready
 
 --- a/unisocwifi/wl_core.c
 +++ b/unisocwifi/wl_core.c
@@ -11,7 +11,7 @@ uwe5622: GTA8 built-in: add the unisoc_wifi device from a delayed work (gta8_sta
  #include <marlin_platform.h>
  #include <linux/of.h>
  #include "sprdwl.h"
-@@ -769,11 +771,56 @@
+@@ -769,11 +771,88 @@
  
  #ifdef OTT_UWE
  static struct platform_device *unisoc_pdev;
@@ -27,11 +27,44 @@ uwe5622: GTA8 built-in: add the unisoc_wifi device from a delayed work (gta8_sta
 +module_param(gta8_start_delay_ms, int, 0444);
 +MODULE_PARM_DESC(gta8_start_delay_ms, "delay before Wi-Fi power on at boot (ms, <0 = manual)");
 +
++/*
++ * Test 68: the device was added while uwe_bsp had never probed -> oops in
++ * start_marlin(). Now wait (poll every 500 ms, up to gta8_start_wait_ms)
++ * until marlin_gta8_wifi_ready(): uwe_bsp probed and the chip's SDIO
++ * function 1 enumerated on sdio1. Give up with a log line, never call in.
++ */
++static int gta8_start_wait_ms = 30000;
++module_param(gta8_start_wait_ms, int, 0644);
++MODULE_PARM_DESC(gta8_start_wait_ms, "max wait for uwe_bsp + SDIO card before Wi-Fi start (ms)");
++static int gta8_start_waited_ms;
++
++static void gta8_wlan_start_work(struct work_struct *work);
++static DECLARE_DELAYED_WORK(gta8_wlan_start, gta8_wlan_start_work);
++
 +static void gta8_wlan_start_work(struct work_struct *work)
 +{
++	int ret;
++
 +	if (unisoc_pdev)
 +		return;
 +	wait_for_initramfs();
++	ret = marlin_gta8_wifi_ready(gta8_start_waited_ms == 0 ||
++				     gta8_start_waited_ms >= gta8_start_wait_ms);
++	if (ret) {
++		if (gta8_start_waited_ms >= gta8_start_wait_ms) {
++			wl_err("gta8: Wi-Fi NOT started: uwe_bsp/SDIO card not ready after %d ms (%d)\n",
++			       gta8_start_waited_ms, ret);
++			gta8_start_waited_ms = 0;	/* gta8_start retries */
++			return;
++		}
++		if (gta8_start_waited_ms == 0)
++			wl_info("gta8: waiting for uwe_bsp + SDIO card (max %d ms)\n",
++				gta8_start_wait_ms);
++		gta8_start_waited_ms += 500;
++		schedule_delayed_work(&gta8_wlan_start, msecs_to_jiffies(500));
++		return;
++	}
++	gta8_start_waited_ms = 0;
 +	wl_info("gta8: adding unisoc_wifi device (powers CP2)\n");
 +	unisoc_pdev = platform_device_alloc("unisoc_wifi", -1);
 +	if (unisoc_pdev && platform_device_add(unisoc_pdev) != 0) {
@@ -40,7 +73,6 @@ uwe5622: GTA8 built-in: add the unisoc_wifi device from a delayed work (gta8_sta
 +		unisoc_pdev = NULL;
 +	}
 +}
-+static DECLARE_DELAYED_WORK(gta8_wlan_start, gta8_wlan_start_work);
 +
 +static int gta8_start_set(const char *val, const struct kernel_param *kp)
 +{
@@ -68,7 +100,7 @@ uwe5622: GTA8 built-in: add the unisoc_wifi device from a delayed work (gta8_sta
  	if (!ret) {
  		unisoc_pdev = platform_device_alloc("unisoc_wifi", -1);
  		if (platform_device_add(unisoc_pdev) != 0)
-@@ -785,6 +832,9 @@
+@@ -785,6 +864,9 @@
  
  static void __exit unisoc_wlan_exit(void)
  {

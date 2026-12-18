@@ -12,6 +12,7 @@
 
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_of.h>
 #include <drm/drm_probe_helper.h>
 
@@ -862,10 +863,14 @@ static void sprd_dsi_encoder_mode_set(struct drm_encoder *encoder,
 	 * the panel bridge's pre_enable (= drm_panel_prepare, which sends the init
 	 * commands), so this is the place to get the link up.
 	 */
+	drm_info(dsi->drm, "dsi: encoder mode_set %dx%d\n", adj_mode->hdisplay, adj_mode->vdisplay);
 	if (dsi->ctx.soc->r1p0) {
+		int ret;
+
 		dsi->ctx.powered = false;	/* re-init with the new mode */
-		if (sprd_dsi_power_on(dsi))
-			drm_err(dsi->drm, "dsi/d-phy power on failed\n");
+		ret = sprd_dsi_power_on(dsi);
+		if (ret)
+			drm_err(dsi->drm, "dsi/d-phy power on failed: %d\n", ret);
 	}
 }
 
@@ -896,6 +901,7 @@ static void sprd_dsi_encoder_enable(struct drm_encoder *encoder)
 				   PHY_CLKLANE_TX_REQ_HS);
 		sprd_dpu_run(dpu);
 		ctx->enabled = true;
+		drm_info(dsi->drm, "dsi: encoder enable done (video mode, HS clock, dpu run)\n");
 		return;
 	}
 
@@ -935,6 +941,7 @@ static void sprd_dsi_encoder_disable(struct drm_encoder *encoder)
 		drm_warn(dsi->drm, "dsi isn't initialized\n");
 		return;
 	}
+	drm_info(dsi->drm, "dsi: encoder disable\n");
 
 	sprd_dpu_stop(dpu);
 	sprd_dphy_fini(ctx);
@@ -952,8 +959,8 @@ static const struct drm_encoder_helper_funcs sprd_encoder_helper_funcs = {
 	.disable	= sprd_dsi_encoder_disable
 };
 
+/* no .destroy: drmm_encoder_init() registers the cleanup (and rejects .destroy) */
 static const struct drm_encoder_funcs sprd_encoder_funcs = {
-	.destroy = drm_encoder_cleanup,
 };
 
 static int sprd_dsi_encoder_init(struct sprd_dsi *dsi,
@@ -965,14 +972,14 @@ static int sprd_dsi_encoder_init(struct sprd_dsi *dsi,
 
 	crtc_mask = drm_of_find_possible_crtcs(dsi->drm, dev->of_node);
 	if (!crtc_mask) {
-		drm_err(dsi->drm, "failed to find crtc mask\n");
+		drm_err(dsi->drm, "failed to find crtc mask (dsi port@0 -> dpu port link?)\n");
 		return -EINVAL;
 	}
 
-	drm_dbg(dsi->drm, "find possible crtcs: 0x%08x\n", crtc_mask);
+	dev_info(dev, "dsi: possible crtcs 0x%08x\n", crtc_mask);
 
 	encoder->possible_crtcs = crtc_mask;
-	ret = drm_encoder_init(dsi->drm, encoder, &sprd_encoder_funcs,
+	ret = drmm_encoder_init(dsi->drm, encoder, &sprd_encoder_funcs,
 			       DRM_MODE_ENCODER_DSI, NULL);
 	if (ret) {
 		drm_err(dsi->drm, "failed to init dsi encoder\n");
@@ -990,13 +997,20 @@ static int sprd_dsi_bridge_init(struct sprd_dsi *dsi,
 	int ret;
 
 	dsi->panel_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
-	if (IS_ERR(dsi->panel_bridge))
-		return PTR_ERR(dsi->panel_bridge);
+	if (IS_ERR(dsi->panel_bridge)) {
+		ret = PTR_ERR(dsi->panel_bridge);
+		dev_err(dev, "dsi: no panel/bridge on port@1 endpoint 0: %d%s\n", ret,
+			ret == -EPROBE_DEFER ? " (panel not drm_panel_add'ed yet)" : "");
+		return ret;
+	}
 
 	ret = drm_bridge_attach(&dsi->encoder, dsi->panel_bridge, NULL, 0);
-	if (ret)
+	if (ret) {
+		dev_err(dev, "dsi: panel bridge attach failed: %d\n", ret);
 		return ret;
+	}
 
+	dev_info(dev, "dsi: panel bridge attached\n");
 	return 0;
 }
 
@@ -1055,31 +1069,38 @@ static int sprd_dsi_bind(struct device *dev, struct device *master, void *data)
 	struct sprd_dsi *dsi = dev_get_drvdata(dev);
 	int ret;
 
+	dev_info(dev, "dsi: component bind start\n");
 	dsi->drm = drm;
 
 	ret = sprd_dsi_encoder_init(dsi, dev);
-	if (ret)
+	if (ret) {
+		dev_err(dev, "dsi: encoder init failed: %d\n", ret);
 		return ret;
+	}
 
 	ret = sprd_dsi_bridge_init(dsi, dev);
 	if (ret)
 		return ret;
 
 	ret = sprd_dsi_context_init(dsi, dev);
-	if (ret)
+	if (ret) {
+		dev_err(dev, "dsi: context init failed: %d\n", ret);
 		return ret;
+	}
 
+	dev_info(dev, "dsi: component bind done\n");
 	return 0;
 }
 
 static void sprd_dsi_unbind(struct device *dev,
 			    struct device *master, void *data)
 {
-	struct sprd_dsi *dsi = dev_get_drvdata(dev);
-
-	drm_of_panel_bridge_remove(dev->of_node, 1, 0);
-
-	drm_encoder_cleanup(&dsi->encoder);
+	/*
+	 * Nothing to undo by hand: the encoder is drmm-managed (cleaned up with the
+	 * drm_device) and the panel bridge comes from devm_drm_of_get_bridge().
+	 * The old drm_of_panel_bridge_remove() + drm_encoder_cleanup() here freed both twice.
+	 */
+	dev_info(dev, "dsi: component unbind\n");
 }
 
 static const struct component_ops dsi_component_ops = {
@@ -1092,6 +1113,7 @@ static int sprd_dsi_host_attach(struct mipi_dsi_host *host,
 {
 	struct sprd_dsi *dsi = host_to_dsi(host);
 	struct dsi_context *ctx = &dsi->ctx;
+	int ret;
 
 	dsi->slave = slave;
 
@@ -1100,8 +1122,10 @@ static int sprd_dsi_host_attach(struct mipi_dsi_host *host,
 	ctx->lp_rate_khz = slave->lp_rate >= 10000000 ? slave->lp_rate / 1000 : slave->lp_rate;
 	if (!ctx->lp_rate_khz)
 		ctx->lp_rate_khz = 20000;	/* 20 MHz escape clock (vendor default) */
-	if (!ctx->hs_rate_khz)
-		return dev_err_probe(host->dev, -EINVAL, "panel did not set hs_rate\n");
+	if (!ctx->hs_rate_khz) {
+		dev_err(host->dev, "dsi: panel did not set hs_rate\n");
+		return -EINVAL;
+	}
 
 	if (slave->mode_flags & MIPI_DSI_MODE_VIDEO)
 		ctx->work_mode = DSI_MODE_VIDEO;
@@ -1115,12 +1139,22 @@ static int sprd_dsi_host_attach(struct mipi_dsi_host *host,
 	else
 		ctx->burst_mode = VIDEO_NON_BURST_WITH_SYNC_EVENTS;
 
-	return component_add(host->dev, &dsi_component_ops);
+	dev_info(host->dev, "dsi: host attach %s: %u lanes, fmt %d, flags 0x%lx, hs %u kHz, lp %u kHz\n",
+		 dev_name(&slave->dev), slave->lanes, slave->format, slave->mode_flags,
+		 ctx->hs_rate_khz, ctx->lp_rate_khz);
+
+	ret = component_add(host->dev, &dsi_component_ops);
+	if (ret)
+		dev_err(host->dev, "dsi: component_add failed: %d\n", ret);
+	else
+		dev_info(host->dev, "dsi: component added\n");
+	return ret;
 }
 
 static int sprd_dsi_host_detach(struct mipi_dsi_host *host,
 				struct mipi_dsi_device *slave)
 {
+	dev_info(host->dev, "dsi: host detach %s\n", dev_name(&slave->dev));
 	component_del(host->dev, &dsi_component_ops);
 
 	return 0;
@@ -1192,6 +1226,7 @@ static int sprd_dsi_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct sprd_dsi *dsi;
+	int ret;
 
 	dsi = devm_kzalloc(dev, sizeof(*dsi), GFP_KERNEL);
 	if (!dsi)
@@ -1202,7 +1237,12 @@ static int sprd_dsi_probe(struct platform_device *pdev)
 	dsi->host.ops = &sprd_dsi_host_ops;
 	dsi->host.dev = dev;
 
-	return mipi_dsi_host_register(&dsi->host);
+	ret = mipi_dsi_host_register(&dsi->host);
+	if (ret)
+		dev_err(dev, "dsi: mipi_dsi_host_register failed: %d\n", ret);
+	else
+		dev_info(dev, "dsi: probed, DSI host registered (component added on panel attach)\n");
+	return ret;
 }
 
 static void sprd_dsi_remove(struct platform_device *pdev)
