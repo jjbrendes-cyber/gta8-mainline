@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Galaxy Tab A8 charger: SGMicro SGM41542 (vendor "sgm,sgm4154x_chg") at 0x3b on
+ * AP I2C4 (0x70700000). Appended to ums512-gta8-test.dts by ml-make-dts.sh when CHG=1.
+ *
+ * Mainline ums512.dtsi has NO i2c nodes and no /aliases; both are added here.
+ * i2c-sprd.c takes the bus number from the "i2cN" alias and refuses to register
+ * the adapter without one (i2c_add_numbered_adapter with nr = -ENODEV).
+ *
+ * Sources (scripts/mainline/display/live.dts):
+ *   i2c@70700000 (line 1510): "sprd,sharkl5pro-i2c", GIC SPI 15 level-high, 400 kHz,
+ *     clocks <apapb-gate 13> <ap-clk 9> <ext-26m>, names enable/i2c/source,
+ *     syscon i2c_rst <0x71000000 + 0x04, bit 12> (vendor only uses it to recover a
+ *     stuck bus; the mainline driver has no reset support, register layout is identical).
+ *   sgm_charger@3b (line 1580): irq-gpio = <ap_gpio(0x20 = gpio@32070000) 156 ACTIVE_LOW>,
+ *     monitored-battery = vendor battery (4.38 V, term 64 mA), OTG regulator subnode.
+ * No pinctrl: the bootloader/Android already muxed I2C4 and GPIO156; the test DT has
+ * no pinctrl driver for ums512.
+ */
+
+#include <dt-bindings/clock/sprd,ums512-clk.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	aliases {
+		i2c4 = &i2c4;
+	};
+};
+
+/* apb@70000000 has no label in mainline ums512.dtsi -> path reference */
+&{/soc/apb@70000000} {
+	i2c4: i2c@700000 {
+		compatible = "sprd,sc9860-i2c";
+		reg = <0x700000 0x100>;
+		interrupts = <GIC_SPI 15 IRQ_TYPE_LEVEL_HIGH>;
+		clock-frequency = <400000>;
+		clock-names = "enable", "i2c", "source";
+		clocks = <&apapb_gate CLK_I2C4_EB>,
+			 <&ap_clk CLK_AP_I2C4>,
+			 <&ext_26m>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		charger@3b {
+			compatible = "sgmicro,sgm41542";
+			reg = <0x3b>;
+			/* vendor: irq-gpio ap_gpio 156 active-low; the chip pulses INT low */
+			interrupts-extended = <&ap_gpio 156 IRQ_TYPE_EDGE_FALLING>;
+			monitored-battery = <&gta8_bat>;
+			/*
+			 * No input-current-limit / input-voltage-limit here on purpose: our
+			 * patched driver (ml-add-charger.sh) is read-only by default and
+			 * reads them back from the chip. Values only matter with
+			 * sgm41542_charger.gta8_rw=1.
+			 */
+
+			regulators {
+				/*
+				 * OTG boost (REG01 OTG_CONFIG, REG06 BOOSTV, REG02 BOOST_LIM).
+				 * No voltage/current constraints -> the regulator core writes
+				 * nothing at registration. Needed later for USB host (USB-HOST.md).
+				 */
+				chg_otg_vbus: otg-vbus {
+					regulator-name = "sgm41542-otg-vbus";
+				};
+			};
+		};
+	};
+};

@@ -1,0 +1,26 @@
+uwe5622: GTA8: BT vendor init without the (proprietary) PSKEY/RF ini files keeps the core powered raw instead of failing rfkill unblock
+
+--- a/tty-sdio/bt_init.c
++++ b/tty-sdio/bt_init.c
+@@ -500,6 +500,21 @@
+ 	}
+ 
+ 	ret = load_config(dev, BT_PSKEY_FILE, cfg);
++#ifdef CONFIG_GTA8_WIFI_DEVICE_UWE5622
++	/*
++	 * Galaxy Tab A8: the Samsung PSKEY/RF ini files (/vendor/etc on the
++	 * tablet) are proprietary and may be missing from the initramfs.
++	 * Keep the core powered without vendor init instead of failing the
++	 * rfkill unblock, so a raw H4 test (scripts/mainline/bt/btscan) can
++	 * still try HCI_Reset (and the 0xFCA1 core enable on its own).
++	 */
++	if (ret == -ENOENT) {
++		dev_warn(dev, "gta8: %s missing: BT core powered WITHOUT vendor init (raw)\n",
++			 BT_PSKEY_FILE);
++		ret = 0;
++		goto out;
++	}
++#endif
+ 	if (ret)
+ 		goto out;
+ 

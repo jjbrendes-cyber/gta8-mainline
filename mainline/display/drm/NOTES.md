@@ -188,3 +188,77 @@ Lines to look for: `dpu: old mmu_int_en 0x.. mmu_sts 0x.. int_raw 0x..` (0xff he
 `dpu poll for ... time out`. Then the A/B test is `sprd_dpu.irq_off=0`: either it stays healthy (MMU clear
 fixed it) or `IRQ STORM` prints the guilty bits.
 Compile (scratch): patch 14 files, 2099 lines, W=1, 0 errors, 0 warnings; applies to ~/code/mainline.
+
+## Test 77: still stormed with the DPU irq off -> not the DPU. irqtop diagnostic added
+
+The DSI is NOT the source either: mainline sprd_dsi (and our version) never calls request_irq for
+GIC SPI 30/31. An irq that was never requested stays disabled at the GIC and cannot storm.
+`sprd_dsi_init()` already writes both controller mask registers to all-1s. So an `irq_off` param
+would do nothing. Added only a bind log line (`dsi: no DSI irq requested (by design)`).
+No register access at bind, because dsi-eb may still be gated there.
+Prime suspect now: the touch controller. HX83102E is TDDI, so the panel reset in `gta8_prepare`
+(first modeset, ~1.2 s) also resets the touch core. Its firmware is wiped (zero-flash), and its EIC
+level irq can stay asserted while the gta8-himax handler can't clear it. In the bring-up build the
+panel init ran before touch probed. Here touch probes first, then gets reset. The other candidate is
+the EIC/GPIO parent irq (test 23 had a storm in sprd_eic_irq_handler).
+New: `scripts/mainline/ml-add-irqtop.sh` (hooked into ml-build.sh after failsafe) -> drivers/misc/gta8-irqtop.c.
+It starts at arch_initcall and runs a delayed work on CPU1. At 5, 10 ... 30 s it logs
+`gta8-irqtop: #N irq I hwirq H chip C name X count T (+D/5s)` (top 5 by delta). Bootargs
+`gta8_irqtop.runs=` and `.period=` control it. Compiled in scratch: 0 errors, 0 warnings.
+Note: ~/code/mainline currently holds an OLDER version of this patch. The new one does not
+`--check` there directly. ml-add-drm.sh's reset-and-reapply path handles that.
+
+## Test 78: no irq storm; CPU0 stuck in softirq, init never starts
+
+irqtop: only arch_timer (~500/s), no SPI. RCU reports "softirq=76/78" on CPU0. That pair is RCU's
+snapshot/count of RCU_SOFTIRQ, so RCU's own softirq hardly ran. CPU0 seems stuck in one long softirq
+handler, or crawling, not re-raising softirqs.
+Audit of the DRM patch and mainline sprd: nothing arms a timer, hrtimer, tasklet or work in the irq_off
+path. The only sleeps are readl_poll_timeout (50 us, 500 ms cap, process context) in the commit,
+plus udelay/msleep in DSI/panel. With no drm_vblank_init there is no vblank timer, and the helpers
+fake the vblank events. kms poll: the panel connector has no `polled` flags, so no poll work runs.
+No change was needed.
+gta8-irqtop now also logs, every sample: CPU0 per-softirq counts with deltas, CPU0's next hard and
+soft hrtimer callbacks (%ps) and how soon they fire, and CPU0's current task. While init has not
+started it also logs pid 1's stack once (where the boot thread waits) and an all-CPU backtrace once.
+New `gta8_irqtop.panic_secs=N`: panics if init hasn't started by N s.
+`panic_on_rcu_stall`: in 7.3 it is only a sysctl (static, kernel/rcu/tree_stall.h), with no bootarg of
+its own. The `sysctl.kernel.panic_on_rcu_stall=1` form is applied by do_sysctl_args() in kernel_init
+after all initcalls, right before init runs. Init never ran here, so it never took effect. Use
+`gta8_irqtop.panic_secs=40 panic=1` instead. panic=1 -> emergency_restart -> failsafe restart handler.
+
+## Test 79: pid 1 asleep in dpu_poll_raw (usleep never woke) during fbcon takeover
+
+Vendor dpu_r4p0 flip/run matches ours: DPI mode sets DPU_CTRL bit2 (REG_UPDATE), and only when the DPU
+is running (!is_stopped). It then waits for INT bit4 UPDATE_DONE, and the ISR sees it because INT_EN has
+it. Stop = CTRL bit1, wait bit0 DONE. Run = CTRL bit0. Same bits, same conditions.
+Fix:
+- dpu_poll_raw is a busy-wait now: readl_poll_timeout_atomic, 10 us steps, at most 50 ms, polls
+  RAW|STS. On timeout it logs once per bit, `dpu: poll timeout (...) bit raw sts en ctrl, continuing`,
+  and goes on. The first success is logged once (`dpu: poll ok`).
+- Polled mode now sets INT_EN = DONE|UPDATE_DONE, in case RAW only latches enabled sources (vendor
+  always has them enabled). The irq is still not requested, so the line stays masked at the GIC.
+Why usleep never woke: unproven. ums512.dtsi's only idle state CORE_PD has `local-timer-stop`, and
+the DT has no SoC broadcast timer, so wakeups depend on the hrtimer broadcast. A lost CPU0 timer
+wakeup after PSCI CORE_PD (post-kexec firmware state?) fits "arch_timer ~7/s, all idle".
+irqtop now logs arch_timer counts per CPU. Quick A/B: bootarg `cpuidle.off=1`. If the hang goes away,
+it's the idle state or the broadcast setup, not the DPU.
+Compile (scratch): 0 errors, 0 warnings.
+
+## Tests 80/82: poll OK, but CPUs 0/5/7 stop taking ticks (cpuidle.off=1 too)
+
+Every SoC register write in the DRM path, compared with gta8-disp.c: same registers, same values
+(AP_AHB 0x1000 set dsi|dispc, 0xbc QoS 0xcf, 0x4 resets, 0x40 |= 3; AP_CLK 0x9c = 3, 0xa0 = 6;
+PMU 0x35c bit3; DPU 0x804 = 0x12, CFG1 0x0044aadc). No GIC, AON or CPU-cluster register is touched,
+and nothing calls stop_machine or holds irqs off for long.
+What differs is the DPU's behaviour after RUN: gta8-disp scans out the reserved 0x9e000000
+logo buffer once, with no further register updates. DRM scans out a CMA/GEM buffer (CMA 128 MB) and
+does REG_UPDATE flips. Prime suspect: the scanout itself, i.e. DDR traffic, address or QoS. A bad
+address (truncated above 4 GiB) or a starving QoS would hit the interconnect, not one register write.
+New A/B bootargs: `sprd_dpu.no_run=1` (never set RUN, no scanout) and `sprd_dpu.no_qos=1` (skip AP_AHB
+0xbc + CFG1). New log line, once: `dpu: layer 0 plane 0 scanout dma 0x...`, which flags "ABOVE 4 GiB" if
+truncated. Also `dpu: run (scanout starts)`.
+irqtop now logs, per CPU: idle, current task, IPIs, timer irqs. It also lists cpuhp/N, ksoftirqd/N
+and migration/N threads that are not sleeping. cpuhp per-CPU state is static in kernel/cpu.c, so it
+can't be read.
+Compile (scratch): 0 errors, 0 warnings.

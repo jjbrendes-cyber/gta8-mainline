@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * SND=1 step 1 (Dec 18): AP I2C3 (0x70600000) where the four Awinic AW88266A speaker amps sit at 0x34-0x37
+ * (live.dts:1449-1500, chip id 0x2013), no amp driver yet - init.sh reads reg 0x00 with i2cget (read-only).
+ * Reset: all four share ap_gpio 51 (live.dts reset-gpio <&ap_gpio 0x33 0>; vendor aw882xx pulses low -> high,
+ * high = running). The hog holds it high. The amps stay powered down (SYSCTRL PWDN is the reset default).
+ * Clocks/irq like i2c4 in charger/dt-snippet.dtsi: GIC SPI 14, CLK_I2C3_EB (12) / CLK_AP_I2C3 (8).
+ */
+/ {
+	aliases {
+		i2c3 = &i2c3;
+	};
+};
+
+&{/soc/apb@70000000} {
+	i2c3: i2c@600000 {
+		compatible = "sprd,sc9860-i2c";
+		reg = <0x600000 0x100>;
+		interrupts = <GIC_SPI 14 IRQ_TYPE_LEVEL_HIGH>;
+		clock-frequency = <400000>;
+		clock-names = "enable", "i2c", "source";
+		clocks = <&apapb_gate CLK_I2C3_EB>,
+			 <&ap_clk CLK_AP_I2C3>,
+			 <&ext_26m>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+	};
+};
+
+&ap_gpio {
+	amp-reset-hog {
+		gpio-hog;
+		gpios = <51 0>;
+		output-high;
+		line-name = "speaker-amps-reset";
+	};
+};

@@ -50,6 +50,7 @@
 #define AON_BASE		0x327d0000
 #define AON_EB0			0x0000
 #define AON_EB0_SET		0x1000
+#define AON_EB0_CLR		0x2000
 #define  AON_GPU_EB		BIT(11)
 #define AON_BOND_OPT0		0x083c		/* "mem_repaired_flag", read only */
 
@@ -81,6 +82,12 @@
 /* Mali */
 #define GPU_BASE		0x60000000
 #define MALI_GPU_ID		0x000
+#define MALI_GPU_IRQ_CLEAR	0x024
+#define MALI_GPU_IRQ_MASK	0x028
+#define MALI_JOB_IRQ_CLEAR	0x1004
+#define MALI_JOB_IRQ_MASK	0x1008
+#define MALI_MMU_IRQ_CLEAR	0x2004
+#define MALI_MMU_IRQ_MASK	0x2008
 
 /* gpu_parents[] order: 26M, 384M, 512M, 614.4M, 768M, GPLL. 1 = 384 MHz. */
 static int core_sel = 1;
@@ -91,6 +98,46 @@ module_param(dvfs_idx, int, 0444);
 MODULE_PARM_DESC(dvfs_idx, "write GPU_DVFS_INDEX_CFG (vendor idx 4=384M ... 7=768M), -1 = leave");
 
 static void __iomem *adi;
+
+/* Kept mapped after a successful power-on so the restart path can undo it (no ioremap there). */
+static void __iomem *s_pmu, *s_aon, *s_apb, *s_gpu;
+static u32 s_cfg0, s_aon_eb0, s_ck[3], s_rst;
+static bool s_saved;
+
+/*
+ * Dec 18, test 106: after a USB test the warm reset kept GPU_TOP on with our clock settings, and the normal
+ * kernel's mali driver failed ("Reset interrupt didn't reach CPU", probe -22) -> no screen in Ubuntu Touch
+ * until a button (PMIC) restart. Called from the gta8-failsafe restart handler on every restart path
+ * (reboot -f, sysrq b): quiet the GPU, then restore clocks, gpu_eb and the power domain to what we found.
+ */
+void gta8_gpu_restore(void);
+void gta8_gpu_restore(void)
+{
+	int i;
+
+	if (!s_saved)
+		return;
+	s_saved = false;
+	writel(0, s_gpu + MALI_GPU_IRQ_MASK);
+	writel(0, s_gpu + MALI_JOB_IRQ_MASK);
+	writel(0, s_gpu + MALI_MMU_IRQ_MASK);
+	writel(~0u, s_gpu + MALI_GPU_IRQ_CLEAR);
+	writel(~0u, s_gpu + MALI_JOB_IRQ_CLEAR);
+	writel(~0u, s_gpu + MALI_MMU_IRQ_CLEAR);
+	writel(s_rst, s_apb + GPU_APB_RST);
+	for (i = 0; i < 3; i++) {
+		void __iomem *r = s_apb + GPU_CLK_CORE + 4 * i;
+
+		writel(readl(r) & ~CGM_EB, r);		/* gate closed before the mux goes back */
+		writel(s_ck[i] & ~CGM_EB, r);
+		writel(s_ck[i], r);
+	}
+	if (!(s_aon_eb0 & AON_GPU_EB))
+		writel(AON_GPU_EB, s_aon + AON_EB0_CLR);
+	writel(s_cfg0, s_pmu + PMU_PD_GPU_TOP_CFG0);
+	pr_emerg("gta8-gpu: restored for restart: cfg0 0x%08x gpu_eb %u clk 0x%x/0x%x/0x%x\n",
+		 s_cfg0, !!(s_aon_eb0 & AON_GPU_EB), s_ck[0], s_ck[1], s_ck[2]);
+}
 
 static void adi_wr(u32 reg, u32 val)
 {
@@ -155,16 +202,16 @@ static void cgm_set(void __iomem *reg, int sel)
 static int gta8_gpu_power_on(struct device *dev)
 {
 	void __iomem *pmu, *aon, *apb, *dvfs, *gpu;
-	u32 cfg0, st, rst, ck[3], i;
+	u32 cfg0, st, st_aon_eb0, rst, ck[3], i;
 	int t, ret = 0;
 
 	gta8_gpu_vdd();
 
 	pmu = ioremap(PMU_BASE, 0x1000);
-	aon = ioremap(AON_BASE, 0x2000);
+	aon = ioremap(AON_BASE, 0x3000);	/* EB0 + set (0x1000) + clear (0x2000) aliases */
 	apb = ioremap(GPU_APB_BASE, 0x1000);
 	dvfs = ioremap(GPU_DVFS_BASE, 0x1000);
-	gpu = ioremap(GPU_BASE, 0x1000);
+	gpu = ioremap(GPU_BASE, 0x4000);
 	if (!pmu || !aon || !apb || !dvfs || !gpu) {
 		ret = -ENOMEM;
 		goto out;
@@ -172,6 +219,7 @@ static int gta8_gpu_power_on(struct device *dev)
 
 	/* 1. GPU_TOP power domain on: clear force_shutdown (vendor: regmap_update_bits(mask, ~mask)) */
 	cfg0 = readl(pmu + PMU_PD_GPU_TOP_CFG0);
+	st_aon_eb0 = readl(aon + AON_EB0);
 	st = readl(pmu + PMU_PWR_STATUS3_DBG);
 	dev_info(dev, "before: pd_gpu_top_cfg0 0x%08x pwr_status3 0x%08x (gpu state %u) aon_eb0 0x%08x bond0 0x%08x\n",
 		 cfg0, st, GPU_TOP_STATE(st), readl(aon + AON_EB0), readl(aon + AON_BOND_OPT0));
@@ -234,6 +282,16 @@ static int gta8_gpu_power_on(struct device *dev)
 
 	/* 8. verify: Mali GPU_ID, expect 0x7xx2xxxx (G52: product 0x7002/0x7402) */
 	dev_info(dev, "Mali GPU_ID 0x%08x\n", readl(gpu + MALI_GPU_ID));
+
+	/* keep what the restart path needs; the rest is unmapped below */
+	s_cfg0 = cfg0;
+	s_aon_eb0 = st_aon_eb0;
+	s_rst = rst;
+	for (i = 0; i < 3; i++)
+		s_ck[i] = ck[i];
+	s_pmu = pmu; s_aon = aon; s_apb = apb; s_gpu = gpu;
+	pmu = aon = apb = gpu = NULL;
+	s_saved = true;
 
 out:
 	if (gpu)

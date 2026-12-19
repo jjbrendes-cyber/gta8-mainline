@@ -158,19 +158,47 @@ bool sprd_dpu_irq_off = true;
 module_param_named(irq_off, sprd_dpu_irq_off, bool, 0444);
 MODULE_PARM_DESC(irq_off, "1 = no DPU irq: poll INT_RAW, no vblank irq (default 1)");
 
+/*
+ * Test 80/82 A/B switches (CPUs stop taking ticks only in DISP=drm builds):
+ * sprd_dpu.no_run=1  never set DPU RUN -> no scanout DDR traffic (screen stays dark)
+ * sprd_dpu.no_qos=1  skip the QoS writes (AP_AHB 0xbc and DPU CFG1), keep reset values
+ */
+static bool no_run;
+module_param(no_run, bool, 0444);
+bool sprd_dpu_no_qos;
+module_param_named(no_qos, sprd_dpu_no_qos, bool, 0444);
+
 #define DPU_IRQ_STORM_LIMIT	10000	/* irqs per second */
 
-/* polled wait for an INT_RAW bit (raw latches even with INT_EN = 0, see gta8-disp.c) */
+/*
+ * Polled wait for a DPU int bit (RAW or STS). Test 79: pid 1 hung in usleep_range()
+ * inside this poll during fbcon takeover (CPU0's timer wakeup never came), so it is a
+ * busy-wait now (udelay, no sleeping), bounded to DPU_POLL_US (> 3 frames at 60 Hz).
+ * On timeout: log once per bit, then carry on (never block the commit).
+ * In polled mode INT_EN still enables DONE/UPDATE_DONE (the irq line itself is never
+ * requested, so it stays masked at the GIC) in case RAW only latches enabled sources.
+ */
+#define DPU_POLL_US	50000
 static int dpu_poll_raw(struct sprd_dpu *dpu, u32 bit, const char *what)
 {
 	struct dpu_context *ctx = &dpu->ctx;
+	static u32 warned;
 	u32 val;
 	int ret;
 
-	ret = readl_poll_timeout(ctx->base + REG_DPU_INT_RAW, val, val & bit, 50, 500000);
+	ret = readl_poll_timeout_atomic(ctx->base + REG_DPU_INT_RAW, val,
+					(val | readl(ctx->base + REG_DPU_INT_STS)) & bit,
+					10, DPU_POLL_US);
 	writel(bit, ctx->base + REG_DPU_INT_CLR);
-	if (ret)
-		drm_err(dpu->drm, "dpu poll for %s time out (raw 0x%x)\n", what, val);
+	if (ret && !(warned & bit)) {
+		warned |= bit;
+		drm_err(dpu->drm, "dpu: poll timeout (%s) bit 0x%x raw 0x%x sts 0x%x en 0x%x ctrl 0x%x, continuing (logged once)\n",
+			what, bit, val, readl(ctx->base + REG_DPU_INT_STS),
+			readl(ctx->base + REG_DPU_INT_EN), readl(ctx->base + REG_DPU_CTRL));
+	} else if (!ret && !(warned & (bit << 16))) {
+		warned |= bit << 16;
+		drm_info(dpu->drm, "dpu: poll ok (%s) bit 0x%x raw 0x%x\n", what, bit, val);
+	}
 	return ret;
 }
 
@@ -396,6 +424,14 @@ static void sprd_dpu_layer(struct sprd_dpu *dpu, struct drm_plane_state *state)
 	for (i = 0; i < fb->format->num_planes; i++) {
 		dma_obj = drm_fb_dma_get_gem_obj(fb, i);
 		addr = dma_obj->dma_addr + fb->offsets[i];
+		if (upper_32_bits(dma_obj->dma_addr + fb->offsets[i]) || !ctx->addr_logged) {
+			ctx->addr_logged = true;
+			drm_info(dpu->drm, "dpu: layer %u plane %d scanout dma 0x%llx (%ux%u pitch %u)%s\n",
+				 index, i, (u64)(dma_obj->dma_addr + fb->offsets[i]),
+				 fb->width, fb->height, fb->pitches[i],
+				 upper_32_bits(dma_obj->dma_addr + fb->offsets[i]) ?
+				 " ABOVE 4 GiB - truncated!" : "");
+		}
 
 		if (i == 0)
 			layer_reg_wr(ctx, REG_LAY_BASE_ADDR0, addr, index);
@@ -479,7 +515,8 @@ static void sprd_dpu_init_r4p0(struct sprd_dpu *dpu)
 		drm_warn(dpu->drm, "dpu-r4p0: only DPI (video mode) is implemented\n");
 
 	dpu_reg_clr(ctx, REG_DPU_CFG0, BIT_DPU_IF_EDPI);
-	writel(ctx->soc->cfg1, ctx->base + REG_DPU_CFG1);
+	if (!sprd_dpu_no_qos)
+		writel(ctx->soc->cfg1, ctx->base + REG_DPU_CFG1);
 	writel(0x00, ctx->base + REG_DPU_CFG2);
 	writel(0x00, ctx->base + REG_DPU_ENHANCE_CFG);
 	writel(0x00, ctx->base + REG_WB_CTRL);
@@ -496,7 +533,8 @@ static void sprd_dpu_init_r4p0(struct sprd_dpu *dpu)
 	dpu_reg_set(ctx, REG_DPI_CTRL, BIT_DPU_DPI_HALT_EN);
 
 	if (ctx->irq_poll) {
-		writel(0x00, ctx->base + REG_DPU_INT_EN);
+		/* irq line not requested (masked at the GIC): enable only so RAW/STS latch */
+		writel(BIT_DPU_INT_DONE | BIT_DPU_INT_UPDATE_DONE, ctx->base + REG_DPU_INT_EN);
 		return;
 	}
 	writel(BIT_DPU_INT_DONE | BIT_DPU_INT_ERR | BIT_DPU_INT_UPDATE_DONE |
@@ -592,6 +630,11 @@ void sprd_dpu_run(struct sprd_dpu *dpu)
 {
 	struct dpu_context *ctx = &dpu->ctx;
 
+	if (no_run) {
+		drm_info(dpu->drm, "dpu: no_run=1, DPU RUN not set (no scanout)\n");
+		return;
+	}
+	drm_info(dpu->drm, "dpu: run (scanout starts)\n");
 	dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_RUN);
 
 	ctx->stopped = false;

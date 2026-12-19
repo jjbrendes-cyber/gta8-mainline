@@ -21,6 +21,8 @@
 
 #include "sprd_ums512_glue.h"
 
+extern bool sprd_dpu_no_qos;	/* sprd_dpu.c, bootarg sprd_dpu.no_qos */
+
 /* AP_AHB (0x20100000) */
 #define AHB_EB			0x0000
 #define AHB_EB_SET		0x1000	/* SC set alias */
@@ -77,7 +79,8 @@ void sprd_ums512_glue(struct sprd_ums512_glue *g, enum sprd_ums512_glue_step ste
 	switch (step) {
 	case UMS512_GLUE_DPU_ON:
 		writel(BIT_DISPC_EB, g->ap_ahb + AHB_EB_SET);
-		glue_rmw(g->ap_ahb + AHB_QOS, 0xff, 0xcf);
+		if (!sprd_dpu_no_qos)
+			glue_rmw(g->ap_ahb + AHB_QOS, 0xff, 0xcf);
 		/* 307.2 MHz instead of the vendor 384: no DVFS driver, 700 mV is enough */
 		writel(DISPC0_CORE_307M2, g->ap_clk + CLK_DISPC0_CORE);
 		/* also resets the GSP (shares 0x20300000); no GSP driver here */

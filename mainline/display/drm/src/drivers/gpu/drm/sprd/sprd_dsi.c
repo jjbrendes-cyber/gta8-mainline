@@ -1054,6 +1054,12 @@ static int sprd_dsi_context_init(struct sprd_dsi *dsi,
 	ctx->int0_mask = 0xffffffff;
 	ctx->int1_mask = 0xffffffff;
 	/*
+	 * Test 77 note: this driver never requests the DSI irqs (GIC SPI 30/31), so they stay
+	 * disabled at the GIC and cannot storm; sprd_dsi_init() also writes both mask regs
+	 * to all-1s. No register access here: dsi-eb may still be gated at bind.
+	 */
+	dev_info(dev, "dsi: no DSI irq requested (by design); controller ints masked at mode_set\n");
+	/*
 	 * sharkl3 assumes the bootloader left the pipe running and skips the
 	 * first enable. r1p0 (ums512) always does a full, real enable.
 	 */

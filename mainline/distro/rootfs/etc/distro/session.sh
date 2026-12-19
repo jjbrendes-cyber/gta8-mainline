@@ -4,13 +4,16 @@
 # fallback weston (drm backend, pixman) + weston-terminal. Logs: /run/<wm>-<user>.log, summary in dmesg "distro:".
 . /etc/distro/common.sh
 [ -f /run/session.gaveup ] && exec sleep 2147483647
-for i in $(seq 1 20); do [ -e /dev/dri/card0 ] && break; sleep 1; done
-[ -e /dev/dri/card0 ] || { log "no /dev/dri/card0 - no desktop"; touch /run/session.gaveup; exec sleep 2147483647; }
+kmscard() { for c in /sys/class/drm/card[0-9]*-*; do [ -e "$c/status" ] && { basename $c | sed 's/-.*//'; return; }; done; }   # first card with a connector (simpledrm card0 or sprd DRM card2)
+for i in $(seq 1 20); do KC=$(kmscard); [ -n "$KC" ] && break; sleep 1; done
+[ -n "$KC" ] || { log "no display card with a connector - no desktop"; touch /run/session.gaveup; exec sleep 2147483647; }
+log "display card: $KC"
 
 mkconf() {   # $1 = wm; writes /run/distro/<wm>.conf for the current ROTATE/SCALE
   mkdir -p /run/distro
-  case "$ROTATE" in 90) T=90; WT=rotate-90; M="0 1 0 -1 0 1";; 180) T=180; WT=rotate-180; M="-1 0 1 0 -1 1";;
-                    270) T=270; WT=rotate-270; M="0 -1 1 1 0 0";; *) T=normal; WT=normal; M="";; esac
+  # Touch: NO calibration matrix - sway maps touch to the output and applies the output transform itself (test 87: Jake tapped D -> D with identity; any rotation matrix double-rotated it).
+  case "$ROTATE" in 90) T=90; WT=rotate-90; M="";; 180) T=180; WT=rotate-180; M="";;
+                    270) T=270; WT=rotate-270; M="";; *) T=normal; WT=normal; M="";; esac
   if [ "$1" = sway ]; then
     KBD=$(command -v wvkbd-mobintl || command -v wvkbd-deskintl || true)
     {
@@ -31,7 +34,7 @@ mkconf() {   # $1 = wm; writes /run/distro/<wm>.conf for the current ROTATE/SCAL
       echo "bindsym Mod4+k exec pkill -USR1 -f wvkbd"
     } > /run/distro/sway.conf
   else
-    O=$(for c in /sys/class/drm/card0-*; do [ -e "$c/status" ] && basename $c | sed 's/^card0-//'; done | head -n1)
+    O=$(for c in /sys/class/drm/$KC-*; do [ -e "$c/status" ] && basename $c | sed "s/^$KC-//"; done | head -n1)
     {
       echo "[core]"; echo "idle-time=0"; echo "require-input=false"
       echo "[shell]"; echo "background-color=0xff008080"; echo "panel-position=top"; echo "locking=false"
@@ -55,7 +58,7 @@ run_wm() {   # $1 = wm, $2 = user; returns the compositor's exit status
   else
     CMD="exec weston --backend=drm --renderer=pixman --shell=desktop -c /run/distro/weston.ini"
   fi
-  RDEV=""; [ "$RENDERER" = gles2 ] && RDEV="WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128"
+  RDEV=""; [ "$RENDERER" = gles2 ] && RDEV="WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128"; RDEV="$RDEV WLR_DRM_DEVICES=/dev/dri/$KC"
   log "starting $W as $U, renderer $RENDERER (log $L)"
   su -s /bin/sh "$U" -c "export HOME=$HM USER=$U XDG_RUNTIME_DIR=$RD XDG_SESSION_TYPE=wayland LIBSEAT_BACKEND=seatd \
       WLR_RENDERER=$RENDERER $RDEV WLR_NO_HARDWARE_CURSORS=1 WLR_LIBINPUT_NO_DEVICES=1 LANG=C.UTF-8 \

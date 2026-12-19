@@ -3,7 +3,8 @@ Usage: python ml-shell.py [--wait SECONDS] "cmd1" "cmd2" ...   (prints all outpu
 Minimal telnet: refuses every option the server offers, then talks plain text."""
 import socket, sys, time
 
-HOST, PORT = "10.15.19.82", 23
+import os
+HOST, PORT = os.environ.get("ML_HOST", "10.15.19.82"), int(os.environ.get("ML_PORT", "23"))
 IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
 
 

@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Galaxy Tab A8: CM4 sensor hub (gta8-shub.c). Appended to ums512-gta8-test.dts.
+ * Values from the live 4.14 DT (display/live.dts):
+ *   mailbox@320a0000 "sprd,mailbox" version 3: inbox 0x320a0000/0x8000, outbox 0x320a8000/0x8000,
+ *     interrupts SPI 82 (inbox), 83 (outbox), 84 (sensor outbox 6), clock = aon_apb 0x4 bit 2
+ *   sipc@d000 "sipc-pmsys": smem pool 0 = AP 0x0000dc00 (CM4 0x2000bc00) size 0x2000 (AON IRAM);
+ *     spipe_pm (channel 4, 2 rings, rx 0xb00, tx 0x180) is the first allocation in it.
+ * The driver polls and never requests the interrupts (listed for later IRQ use; mapping them
+ * does not enable them). Mainline has no binding for this; "sprd,sc9863a-mailbox"-style R1 in
+ * drivers/mailbox/sprd-mailbox.c matches the register layout but would need supp_id 6 + the
+ * v3 recv-flag wait, so this node is private to gta8-shub.
+ */
+/ {
+	sensorhub@320a0000 {
+		compatible = "samsung,gta8-shub";
+		reg = <0x0 0x320a0000 0x0 0x8000>,	/* mailbox inbox (AP = block 0) */
+		      <0x0 0x320a8000 0x0 0x8000>,	/* mailbox outbox (AP block 0, sensor block 6) */
+		      <0x0 0x0000dc00 0x0 0x2000>;	/* SIPC pool 0 (AON IRAM), CM4 view 0x2000bc00 */
+		reg-names = "inbox", "outbox", "smem";
+		interrupts = <GIC_SPI 82 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 83 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 84 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "inbox", "outbox", "sensor";
+	};
+};

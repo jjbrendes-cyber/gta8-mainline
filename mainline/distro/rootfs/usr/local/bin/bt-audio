@@ -1,0 +1,19 @@
+#!/bin/sh
+# Bluetooth headphones on mainline Alpine (Dec 18). Put the headphones in pairing mode first.
+#   bt-audio scan          list nearby classic (headphone) devices for 40 s (look for the headphones' name)
+#   bt-audio pair MAC      pair + trust + connect (no PIN; headphones use "just works")
+#   bt-audio play MAC      2 s sine test tone through A2DP (quiet: alsa softvol not involved, headphones' own volume)
+#   bt-audio status        connected devices + bluealsa PCMs
+set -u
+case "${1:-}" in
+scan) bluetoothctl --timeout 40 scan bredr >/dev/null 2>&1; bluetoothctl devices ;;
+pair) M=$2	# Dec 19 (test 118): ONE bluetoothctl session - a second scan flushes the found device ("not available")
+  ( echo "agent NoInputNoOutput"; echo "default-agent"; echo "scan bredr"
+    for i in $(seq 1 40); do sleep 1; bluetoothctl devices | grep -q "$M" && break; done
+    echo "scan off"; sleep 1; echo "pair $M"; sleep 15; echo "trust $M"; sleep 1; echo "connect $M"; sleep 8; echo quit
+  ) | bluetoothctl 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -aE "Pairing successful|Failed|Connection successful|not available|Error" | tail -4
+  bluetoothctl info "$M" | grep -E 'Name|Paired|Connected' ;;
+play) M=$2; speaker-test -D "bluealsa:DEV=$M,PROFILE=a2dp" -c 2 -r 44100 -t sine -f 440 -l 1 -p 2000 2>&1 | tail -4 ;;
+status) bluetoothctl devices Connected 2>/dev/null || bluetoothctl info | grep -E 'Name|Connected'; bluealsa-aplay -L 2>/dev/null | head ;;
+*) sed -n 2,7p "$0" ;;
+esac

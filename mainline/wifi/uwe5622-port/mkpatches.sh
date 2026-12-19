@@ -15,3 +15,5 @@ mk 0003-gta8-boot-flow.patch "uwe5622: GTA8 boot flow = Samsung vendor: PMIC on,
 	unisocwcn/platform/wcn_boot.c unisocwcn/sdio/sdiohal_main.c unisocwcn/platform/wcn_procfs.c unisocwcn/include/marlin_platform.h
 mk 0004-gta8-deferred-wifi-start.patch "uwe5622: GTA8 built-in: add the unisoc_wifi device from a delayed work (gta8_start_delay_ms / gta8_start) once uwe_bsp + SDIO card are ready" \
 	unisocwifi/wl_core.c
+mk 0005-gta8-bt-raw-without-ini.patch "uwe5622: GTA8: BT vendor init without the (proprietary) PSKEY/RF ini files keeps the core powered raw instead of failing rfkill unblock" \
+	tty-sdio/bt_init.c

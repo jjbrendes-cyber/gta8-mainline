@@ -93,7 +93,9 @@ seatd -g seat > /run/seatd.log 2>&1 &
   if [ -e /sys/class/net/wlan0 ]; then
     ip link set wlan0 up && log "wlan0 up"; sleep 3
     for t in 1 2 3; do n=$(iw dev wlan0 scan 2>/tmp/scan.err | grep -c '^BSS '); log "wifi scan $t: $n networks $(head -c 120 /tmp/scan.err)"; [ "$n" -gt 0 ] && break; sleep 5; done
-  fi ) &
+  fi; touch /run/wifi-scan.done ) &
+# Bluetooth (BT=1 kernel): btvhci -> hci0, dbus + bluetoothd, timed scan; logs "gta8-distro-bt:" (bootarg gta8.bt=0 = off)
+[ -x /etc/distro/bt.sh ] && { /etc/distro/bt.sh > /run/bt-sh.log 2>&1 & log "bt.sh started"; }
 # GPU proof (Mali-G52 via panfrost): logs "distro: gpu-proof ..." lines to dmesg; frame goes to fb0 before the desktop takes over
 if [ "$GPUPROOF" = 1 ] && [ -x /usr/local/bin/gpu-proof ]; then
   ( for i in $(seq 1 20); do [ -e /dev/dri/renderD128 ] && break; sleep 1; done
@@ -101,10 +103,24 @@ if [ "$GPUPROOF" = 1 ] && [ -x /usr/local/bin/gpu-proof ]; then
 fi
 log "seatd started"
 
-# --- same safety as the initramfs: restart after HOLD s (the kernel failsafe resets anyway)
-if [ "$HOLD" -gt 0 ] 2>/dev/null; then
-  ( t=0; while [ $t -lt $HOLD ]; do sleep 60; t=$((t+60))
-      log "alive ${t}s; usb0 $(cat /sys/class/net/usb0/operstate 2>/dev/null); load $(cut -d' ' -f1-3 /proc/loadavg); mem free $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB"; done
-    log "hold ${HOLD}s reached: reboot -f"; sync; reboot -f ) &
-fi
+# --- heartbeat + end-of-run restart (Dec 19 review of tests 119/121).
+# The beat comes from THIS loop, so if the loop (or the restart below) gets stuck, beats stop and the kernel
+# failsafe resets (feed mode: no beat for 120 s = no feeding). HOLD=0 = run forever, still beating.
+# Restart order: sysrq on, dump blocked tasks (sysrq w) into the log, 'stop' (kernel: emergency restart in 12 s,
+# hardware reset in 30 s), arm a sysrq-b fallback, then reboot -nf (no sync: root is tmpfs overlay + ro squashfs,
+# userdata is mounted ro,noload - nothing to flush; test 121 most likely hung in sync).
+BEAT=/sys/module/gta8_failsafe/parameters/beat
+case "$HOLD" in ""|*[!0-9]*) log "bad gta8.hold=$HOLD - using 540"; HOLD=540 ;; esac
+( t=0; n=0
+  while [ "$HOLD" -le 0 ] 2>/dev/null || [ $t -lt $HOLD ]; do
+    [ -w $BEAT ] && echo 1 > $BEAT
+    sleep 20; t=$((t+20)); n=$((n+1))
+    [ $((n % 3)) = 0 ] && log "alive ${t}s; usb0 $(cat /sys/class/net/usb0/operstate 2>/dev/null); load $(cut -d' ' -f1-3 /proc/loadavg); mem free $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB"
+  done
+  echo 1 > /proc/sys/kernel/sysrq; log "hold ${HOLD}s reached: restarting"
+  echo w > /proc/sysrq-trigger; log "blocked tasks dumped (sysrq w)"
+  [ -w $BEAT ] && echo stop > $BEAT; log "failsafe stop sent"
+  ( sleep 15; echo b > /proc/sysrq-trigger ) &
+  log "reboot -nf"; reboot -nf
+  log "reboot -nf returned - waiting for the sysrq b fallback" ) &
 log "boot.sh done"

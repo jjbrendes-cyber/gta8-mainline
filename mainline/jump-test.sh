@@ -2,17 +2,23 @@
 # PC side: jump-test.sh N "label"  - ships the current WSL build as Image-testN, jumps, waits, reports.
 N=$1; LABEL=$2
 KEY=~/.ssh/gta8_ed25519; O="-i $KEY -o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=no"
+[ -n "$RELAYCONF" ] && O="$O -F $RELAYCONF"   # RELAYCONF = ssh config that reaches the USB address through a relay machine
 HERE=/path/to/gta8-mainline/mainline
-PUSH=/path/to/push; mkdir -p $PUSH
+PUSH=/path/to/scratch/push; mkdir -p $PUSH
 # USB IPv6 link-local fallback: when Windows gets no IPv4 on the RNDIS link (seen Dec 17) and Tailscale is stuck
 ll() { powershell.exe -NoProfile -Command '$i=(Get-NetAdapter | ?{$_.InterfaceDescription -match "NDIS based"} | select -First 1).ifIndex; if($i){Get-NetNeighbor -InterfaceIndex $i -AddressFamily IPv6 -ErrorAction SilentlyContinue | ?{$_.IPAddress -like "fe80*" -and $_.State -ne "Unreachable"} | select -First 1 | %{"$($_.IPAddress)%$i"}}' 2>/dev/null | tr -d '\r'; }
 pick() { for a in 10.15.19.82 $(ll) TABLET_TAILSCALE_IP; do timeout 35 ssh $O phablet@$a true 2>/dev/null && { echo $a; return; }; done; }
 A=$(pick); [ -n "$A" ] || { echo "TABLET UNREACHABLE"; exit 1; }
+# Dec 18: never upload the big Image over Tailscale (stalls the tablet; test 109 first try) - stop instead
+case $A in 100.64.*) [ -z "$ALLOW_TS_UPLOAD" ] && { echo "ONLY TAILSCALE REACHABLE - not uploading over Wi-Fi (set ALLOW_TS_UPLOAD=1 to force)"; exit 1; };; esac
 case $A in *:*) SA="[$A]";; *) SA=$A;; esac
 if [ -n "$ML" ]; then  # ML=1: mainline test - ships push/Image-ml + ums512-gta8-test.dtb, no UT initrd, PMIC wdt kept on
   cp $PUSH/Image-ml $PUSH/Image-test$N; cp $PUSH/ums512-gta8-test.dtb $PUSH/dtb-test$N.dtb
   scp -q $O $PUSH/dtb-test$N.dtb phablet@$SA:kexec-work/ || exit 1
-  ssh $O phablet@$A "touch ~/kexec-work/no-initrd-test$N ~/kexec-work/keep-pmic-wdt-test$N"
+  # RSTOFF=1 (Dec 19): let tablet-jump.sh send "watchdog rstoff" (PMIC reset off) so mainline can run past ~160-480 s;
+  # hang safety is then only mainline's own AP-watchdog failsafe (gta8_failsafe=N). The next normal boot re-arms the PMIC wdt.
+  if [ "$RSTOFF" = 1 ]; then ssh $O phablet@$A "touch ~/kexec-work/no-initrd-test$N; rm -f ~/kexec-work/keep-pmic-wdt-test$N"
+  else ssh $O phablet@$A "touch ~/kexec-work/no-initrd-test$N ~/kexec-work/keep-pmic-wdt-test$N"; fi
 else
 echo "cp ~/code/kexec-build/KERNEL_OBJ/arch/arm64/boot/Image /path/to/push/Image-test$N" | wsl -d gta8-build -- bash -s
 fi

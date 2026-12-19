@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Galaxy Tab A8 (SM-X200) sensors, first step: HALL sensor (book-cover magnet) as a
+ * standard gpio-keys switch. DRAFT, not wired into ml-make-dts.sh yet (see NOTES.md).
+ *
+ * Why only the hall sensor: accel/gyro (BMI320), magnetometer (MMC5603) and the ambient
+ * light sensor (STK3x1x and/or LTR578) all sit behind the Unisoc CM4 sensor hub
+ * (PM_SYS co-processor) and are NOT reachable from the AP I2C buses. The only AP-side
+ * sensor nodes in the live DT are not fitted (tcs3430@39 and vl53l0@52 on I2C4 fail
+ * probe with -EIO / "doesn't exist"). Details: NOTES.md.
+ *
+ * Sources:
+ *   live.dts:799-803  hall_detect { hall,nirq-gpio = <&ap_gpio 0x54 0>; compatible = "sprd,hall_detect"; }
+ *   vendor drivers/misc/hall/hallsensor.c:49-60 + hallsensor.h:4-5:
+ *     GPIO level 0 = HALL_NEAR (cover closed), 1 = HALL_FAR (open) -> active LOW.
+ *     The vendor driver reports EV_SW SW_FLIP (Samsung convention); we use SW_LID so
+ *     logind / desktops treat a closed cover like a closed laptop lid.
+ *
+ * Needs nothing new in the kernel config: KEYBOARD_GPIO + GPIO_SPRD are already set by
+ * ml-build.sh. gpio-sprd.c supports IRQ_TYPE_EDGE_BOTH (gpio-sprd.c:165), which
+ * gpio-keys uses for switches. No pinctrl: the bootloader already muxed GPIO84 as input.
+ *
+ * ap_gpio is the label defined in ml-make-dts.sh (&aon gpio@70000 = 0x32070000).
+ * Raw numbers are used for the input codes because ml-make-dts.sh strips #include lines
+ * and the base file's gpio-keys node also uses raw codes:
+ *   EV_SW = 5, SW_LID = 0, GPIO_ACTIVE_LOW = 1.
+ */
+
+/ {
+	gpio-keys-hall {
+		compatible = "gpio-keys";
+		label = "gta8-hall";
+
+		switch-cover {
+			label = "Hall Sensor";
+			gpios = <&ap_gpio 84 1>;	/* GPIO_ACTIVE_LOW: low = cover closed */
+			linux,input-type = <5>;		/* EV_SW */
+			linux,code = <0>;		/* SW_LID */
+			debounce-interval = <15>;
+			/* wakeup-source; -> add once suspend is a thing on mainline */
+		};
+	};
+};

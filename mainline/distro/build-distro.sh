@@ -58,6 +58,7 @@ PKGS="alpine-base busybox-extras dropbear dropbear-scp openssh-sftp-server doas
  weston weston-backend-drm weston-shell-desktop weston-terminal weston-clients
  mesa-dri-gallium mesa-egl mesa-gbm mesa-gles
  iw wireless-regdb wpa_supplicant
+ dbus bluez bluez-alsa bluez-alsa-utils alsa-utils
  evtest drm_info"
 if [ "${REUSE:-0}" = 1 ] && [ -f "$ROOT/lib/apk/db/installed" ]; then echo "REUSE=1: keeping $ROOT"; else
 newroot "$ROOT"
@@ -154,11 +155,18 @@ fi  # REUSE
 for f in $(cd "$WIN/rootfs" && find . -type f); do
   mkdir -p "$ROOT/$(dirname "$f")"; tr -d '\r' < "$WIN/rootfs/$f" > "$ROOT/$f"
 done
-chmod 755 "$ROOT"/etc/distro/*.sh; chmod 755 "$ROOT"/usr/local/bin/wifi
+chmod 755 "$ROOT"/etc/distro/*.sh; chmod 755 "$ROOT"/usr/local/bin/wifi "$ROOT"/usr/local/bin/bt-audio
 # Wi-Fi firmware for the uwe5622 kernel (proprietary: from the tablet, local only - lives in wifi/fw, never published)
 F=$WIN/../wifi/fw
 if [ -f $F/wcnmodem.bin ]; then mkdir -p "$ROOT/lib/firmware"; cp $F/wcnmodem.bin "$ROOT/lib/firmware/"
   [ -f $F/wifi_board_config.ini ] && for n in 1 2; do cp $F/wifi_board_config.ini "$ROOT/lib/firmware/wifi_2355b001_${n}ant.ini"; done; echo "== wifi firmware added"; fi
+# Bluetooth (BT=1 kernels, /etc/distro/bt.sh): vendor PSKEY/RF ini (proprietary, local only - loaded by the kernel via
+# request_firmware at rfkill unblock, i.e. from Alpine's /lib/firmware) + static btvhci/btscan built like ml-build.sh
+for b in bt_configure_pskey.ini bt_configure_rf.ini; do [ -f $F/$b ] && { mkdir -p "$ROOT/lib/firmware"; cp $F/$b "$ROOT/lib/firmware/"; echo "== $b added"; }; done
+BTS=$WIN/../bt; mkdir -p "$ROOT/usr/local/bin"
+aarch64-linux-gnu-gcc -static -O2 -Wall -o "$ROOT/usr/local/bin/btvhci" $BTS/btvhci.c
+aarch64-linux-gnu-gcc -static -O2 -Wall -o "$ROOT/usr/local/bin/btscan" $BTS/btscan.c
+chmod 755 "$ROOT/usr/local/bin/btvhci" "$ROOT/usr/local/bin/btscan"; echo "== btvhci + btscan added"
 # GPU proof binary (gpu/userspace/gpu-proof.c, built by build-gpu-user.sh); run via /lib/ld-musl (its interp points at /alpine)
 [ -f ~/code/ml-gpu-user/slim/usr/bin/gpu-proof ] && { mkdir -p "$ROOT/usr/local/bin"; cp ~/code/ml-gpu-user/slim/usr/bin/gpu-proof "$ROOT/usr/local/bin/"; chmod 755 "$ROOT/usr/local/bin/gpu-proof"; echo "== gpu-proof added"; }
 chmod 600 "$ROOT/etc/doas.d/distro.conf" 2>/dev/null || true

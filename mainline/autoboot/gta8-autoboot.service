@@ -1,0 +1,15 @@
+# DRAFT (Dec 19) - NOT INSTALLED. Needs Jake's OK first.
+# Install: sudo cp gta8-autoboot.service /etc/systemd/system/ && sudo systemctl enable gta8-autoboot.service
+# Undo:    touch /home/phablet/.no-autoboot   (or: sudo systemctl disable gta8-autoboot.service)
+[Unit]
+Description=Tab A8: jump into mainline Alpine at boot (Volume Up held = stay in Ubuntu Touch)
+After=local-fs.target home.mount
+Before=lightdm.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /home/phablet/mainline/gta8-autoboot.sh
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

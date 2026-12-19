@@ -225,6 +225,15 @@ tr -d '\r' < /path/to/gta8-mainline/mainline/wifi/dt-snippet.dtsi | grep -v '^#i
 [ "$DISP" = drm ] && tr -d '\r' < /path/to/gta8-mainline/mainline/display/drm/dt-snippet.dtsi | grep -v '^#include' >> $OUT
 # GPU shim + panfrost from gpu/dt-snippet.dtsi
 tr -d '\r' < /path/to/gta8-mainline/mainline/gpu/dt-snippet.dtsi | grep -v '^#include' >> $OUT
+[ "$SHUB" = 1 ] && tr -d '\r' < /path/to/gta8-mainline/mainline/sensors/shub-dt-snippet.dtsi | grep -v '^#include' >> $OUT && echo "SHUB=1: sensor hub node added"
+# hall sensor (cover magnet) = gpio-keys SW_LID on ap_gpio 84, from sensors/dt-snippet.dtsi (Dec 18)
+tr -d '\r' < /path/to/gta8-mainline/mainline/sensors/dt-snippet.dtsi | grep -v '^#include' >> $OUT
+# CHG=1: AP I2C4 + SGM41542 charger from charger/dt-snippet.dtsi
+[ "$SND" = 1 ] && tr -d '\r' < /path/to/gta8-mainline/mainline/sound/amp-dt-snippet.dtsi | grep -v '^#include' >> $OUT && echo "SND=1: i2c3 + amp reset hog added"
+[ "$SNDSOC" = 1 ] && tr -d '\r' < /path/to/gta8-mainline/mainline/sound/sound-dt-snippet.dtsi | grep -v '^#include' >> $OUT && echo "SNDSOC=1: AP DMA + I2S0 + 4 amps + sound card added"
+[ "$CHG" = 1 ] && tr -d '\r' < /path/to/gta8-mainline/mainline/charger/dt-snippet.dtsi | grep -v '^#include' >> $OUT && echo "CHG=1: charger DT added"
+# USBHOST=1 + CHG=1: VBUS for host mode = the charger's OTG boost regulator
+[ "$USBHOST" = 1 ] && [ "$CHG" = 1 ] && printf '\n&{/usb@5fff0000} {\n\tvbus-supply = <&chg_otg_vbus>;\n};\n' >> $OUT && echo "USBHOST=1: usb vbus-supply = chg_otg_vbus"
 for l in mm_clk mm_gate gpu_clk; do grep -q "^\s*$l:" arch/arm64/boot/dts/sprd/ums512.dtsi && printf '\n&%s {\n\tstatus = "disabled";\n};\n' $l >> $OUT; done
 # CoreSight: disable every funnel/etf/etb/etm/replicator node under /soc (keeps phandle refs valid)
 for n in $(grep -oE '(funnel|etf|etb|etm|replicator|tpiu|stm)@[0-9a-f]+ \{' arch/arm64/boot/dts/sprd/ums512.dtsi | cut -d' ' -f1 | sort -u); do
@@ -235,3 +244,5 @@ wc -l $OUT; grep -c no-map $OUT
 echo DTS_OK
 # DISTRO=1: boot into Alpine (distro/), longer failsafe
 [ -n "$DISTRO" ] && sed -i 's/gta8_failsafe=600 /gta8_failsafe=1800 gta8.distro=alpine gta8.hold=1700 gta8.rotate=90 gta8.renderer=gles2 /' $OUT && echo "DISTRO=1: bootargs set"; true
+[ "$DISP" = drm ] && sed -i 's/gta8_failsafe=/fbcon=map:9 gta8_failsafe=/' $OUT && echo "DISP=drm: fbcon=map:9 (fbcon off the uncached scanout buffer)"
+true	# the [ ] && lines above return 1 when their switch is off; ml-build.sh runs with set -e

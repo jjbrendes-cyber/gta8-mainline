@@ -16,7 +16,7 @@
 #     + Bluetooth tty (sprd-mtty) and GNSS ctl: they call into the disabled chip driver -> NULL deref (test 16).
 N=$1; KEY=~/.ssh/gta8_ed25519; O="-i $KEY -o BatchMode=yes -o ConnectTimeout=6"
 A=10.15.19.82; ssh $O phablet@$A true 2>/dev/null || A=TABLET_TAILSCALE_IP
-T=/path/to/push
+T=/path/to/scratch/push
 ssh $O phablet@$A "echo '' | sudo -S -p '' cat /sys/firmware/fdt" > $T/fdt-live.dtb || exit 1
 cat > $T/dtb-edit.sh <<'WSL'
 set -e

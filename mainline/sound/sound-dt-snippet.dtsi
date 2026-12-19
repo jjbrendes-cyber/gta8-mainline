@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Route 3 (DSP-free speakers) DT DRAFT, Dec 18 2026 - NOT wired into ml-make-dts.sh yet (ml-add-sound.sh prints how).
+ * Append AFTER amp-dt-snippet.dtsi (needs its i2c3 node + reset hog). Labels/macros from mainline ums512.dtsi.
+ *
+ * - AP DMA (not in mainline ums512.dtsi): live.dts:1892-1901 (sprd,sharkl5(pro)-dma, SPI 24, 28 channels,
+ *   clock apahb gate 4 = CLK_DMA_PUB_EB). Mainline sprd-dma.c only matches "sprd,sc9860-dma"; the vendor binds
+ *   the same driver for sharkl5pro (vendor drivers/dma/sprd-dma.c:1349-1360).
+ * - AP I2S0: live.dts:1766-1792 (0x70c00000, clocks clk_iis0 / twpll 128m / twpll 153m6, syscon ap-apb).
+ *   DMA request: live.dts:7306-7310 says <&ap_dma 5> "iis0_tx", BUT the vendor pcm overrides it with
+ *   slave_id = DMA_REQ_IIS0_TX = (3 + 1) = 4 (sprd-audio-agcp.h:423-424 -> i2s.c hw_params
+ *   dma_data->channels[0] -> sprd-dmaengine-pcm.c:926 -> vendor sprd-dma.c:870). Mainline has no slave_id
+ *   override, so the DT cell must be the effective one: 4. If DMA never completes in stage B, try 5.
+ * - Amps: live.dts:1449-1500, sound-channel 0/1/1/0. Our own compatible (not "awinic,aw882xx_smartpa").
+ * - Card: audio-graph-card2 "semi-multi" (1 CPU : 4 codecs; simple-audio-card only takes ONE codec per
+ *   link, see sound/soc/generic/simple-card.c simple_dai_link_of). CPU is I2S clock provider.
+ */
+
+&soc {
+	ap_dma: dma-controller@20000000 {
+		compatible = "sprd,sc9860-dma";
+		reg = <0 0x20000000 0 0x4000>;
+		interrupts = <GIC_SPI 24 IRQ_TYPE_LEVEL_HIGH>;
+		#dma-cells = <1>;
+		dma-channels = <28>;
+		clock-names = "enable";
+		clocks = <&apahb_gate CLK_DMA_PUB_EB>;
+	};
+};
+
+&{/soc/apb@70000000} {
+	ap_i2s0: i2s@c00000 {
+		compatible = "samsung,gta8-ap-i2s";
+		reg = <0xc00000 0x1000>;
+		clock-names = "enable", "iis", "source";
+		clocks = <&apapb_gate CLK_IIS0_EB>,
+			 <&ap_clk CLK_AP_IIS0>,
+			 <&pll2 CLK_TWPLL_153M6>;
+		sprd,syscon-ap-apb = <&ap_apb_regs>;
+		dmas = <&ap_dma 4>;
+		dma-names = "tx";
+		#sound-dai-cells = <0>;
+
+		i2s0_port: port {
+			i2s0_ep: endpoint {
+				remote-endpoint = <&spk_x_ep>;
+				format = "i2s";
+				bitclock-master;
+				frame-master;
+			};
+		};
+	};
+};
+
+&i2c3 {
+	spk_amp0: amp@34 {
+		compatible = "samsung,gta8-aw88266";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+		sound-channel = <0>;
+		sound-name-prefix = "SPK34";
+		port { amp34_ep: endpoint { remote-endpoint = <&spk_a_ep>; }; };
+	};
+	spk_amp1: amp@35 {
+		compatible = "samsung,gta8-aw88266";
+		reg = <0x35>;
+		#sound-dai-cells = <0>;
+		sound-channel = <1>;
+		sound-name-prefix = "SPK35";
+		port { amp35_ep: endpoint { remote-endpoint = <&spk_b_ep>; }; };
+	};
+	spk_amp2: amp@36 {
+		compatible = "samsung,gta8-aw88266";
+		reg = <0x36>;
+		#sound-dai-cells = <0>;
+		sound-channel = <1>;
+		sound-name-prefix = "SPK36";
+		port { amp36_ep: endpoint { remote-endpoint = <&spk_c_ep>; }; };
+	};
+	spk_amp3: amp@37 {
+		compatible = "samsung,gta8-aw88266";
+		reg = <0x37>;
+		#sound-dai-cells = <0>;
+		sound-channel = <0>;
+		sound-name-prefix = "SPK37";
+		port { amp37_ep: endpoint { remote-endpoint = <&spk_d_ep>; }; };
+	};
+};
+
+/ {
+	sound-speakers {
+		compatible = "audio-graph-card2";
+		label = "gta8-speakers";
+		links = <&i2s0_port>;
+
+		multi {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			ports@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				port@0 { reg = <0>; spk_x_ep: endpoint { remote-endpoint = <&i2s0_ep>; }; };
+				port@1 { reg = <1>; spk_a_ep: endpoint { remote-endpoint = <&amp34_ep>; }; };
+				port@2 { reg = <2>; spk_b_ep: endpoint { remote-endpoint = <&amp35_ep>; }; };
+				port@3 { reg = <3>; spk_c_ep: endpoint { remote-endpoint = <&amp36_ep>; }; };
+				port@4 { reg = <4>; spk_d_ep: endpoint { remote-endpoint = <&amp37_ep>; }; };
+			};
+		};
+	};
+};
