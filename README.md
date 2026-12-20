@@ -50,7 +50,8 @@ back to stock with nobody touching it.
 - **Shell over USB.** `mainline/ml-shell.py` talks to the shell that the mainline initramfs runs on the USB gadget.
 - **Network fallbacks.** After a rough boot, Windows often gets no IPv4 address from the tablet's USB link and
   falls back to 169.254.x.x. `jump-test.sh` then reaches the tablet over IPv6 link-local instead, which needs no
-  DHCP server, and it won't upload over Tailscale unless told to. A 75 MB upload takes under a minute that way.
+  DHCP server. A 75 MB upload takes under a minute over the cable that way, and the script won't upload over
+  Tailscale unless told to.
   `rescue/gta8-net-rescue.sh` pings the default gateway and checks Tailscale every minute.
 - **Is the screen actually lit?** `mainline/lightmeter.sh` toggles the backlight and averages the battery
   fuel-gauge current: about +1 mA dark vs. about -270 mA at full backlight. A clean, repeatable step means the
