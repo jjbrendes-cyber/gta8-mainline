@@ -12,6 +12,8 @@ back to stock with nobody touching it.
 
 **Work in progress, roughly 80% of the way to a daily-usable tablet** (updated Dec 19, 2026).
 
+The home network this was all built and tested on is written up in my [homelab repo](https://github.com/jjbrendes-cyber/homelab).
+
 ![The mainline kernel's boot log printed on the panel over the display driver's color-bar test pattern](docs/boot-console.jpg)
 
 *Boot console on the panel: the kernel's log drawn over the display driver's color-bar test pattern. Our own drivers show up in it (`gta8-usb`, `marlin_init`, the Himax touch firmware load), all the way to `Run /init`.*
