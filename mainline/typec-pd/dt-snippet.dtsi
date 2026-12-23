@@ -1,0 +1,18 @@
+/*
+ * gta8-pd needs NO device tree node: it finds "sprd,sc2730" (regmap, PMIC irq 9) and "sprd,sc2730-efuse" itself and
+ * describes the connector with a software node. Both nodes are already in ml-make-dts.sh. Nothing to add.
+ *
+ * For reference only, the connector the driver creates, written as DT (Samsung's stock values in brackets):
+ *
+ *	connector {
+ *		compatible = "usb-c-connector";
+ *		label = "USB-C";
+ *		data-role = "dual";
+ *		power-role = "sink";			// "dual" with gta8_pd.src=1	[dual, try-power-role sink]
+ *		op-sink-microwatt = <2500000>;		//				[10000000]
+ *		sink-pdos = <PDO_FIXED(5000, 2000, PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;	// [5 V 2 A]
+ *		source-pdos = <PDO_FIXED(5000, 900, PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
+ *	};							//				[5 V 0.4 A]
+ *
+ * Only 5 V on purpose: with no other sink PDO, tcpm cannot ask a charger for 9 V or more.
+ */

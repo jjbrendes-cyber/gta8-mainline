@@ -1,16 +1,24 @@
 #!/bin/sh
-# Connect wlan0 to a Wi-Fi network. Jake types the name and password; nothing is saved to disk (config lives in /run, RAM only).
+# Connect wlan0 to a Wi-Fi network. Jake types the name and password; it is kept only when saving is on (/run/persist): /etc/wifi.conf, root-only. "wifi forget" removes it.
 [ "$(id -u)" = 0 ] || exec doas "$0" "$@"
+[ "$1" = forget ] && { rm -f /etc/wifi.conf; echo "Saved network removed."; exit 0; }
 ip link set wlan0 down 2>/dev/null
 ip link set wlan0 address 02:a8:00:00:00:01 2>/dev/null   # driver reports 00:00:00:00:00:00
 ip link set wlan0 up || { echo "no wlan0 - this test kernel has no Wi-Fi"; exit 1; }
 echo "Networks nearby:"; iw dev wlan0 scan 2>/dev/null | sed -n 's/^\tSSID: //p' | grep -v '^$' | sort -u | nl -w2 -s') ' > /run/ssids; cat /run/ssids
 printf 'Type the number of your network (or its name): '; read -r SSID
-case "$SSID" in ''|*[!0-9]*) ;; *) SSID=$(sed -n "${SSID}p" /run/ssids | cut -c5-);; esac; echo "Using: $SSID"
-printf 'Password (hidden): '; stty -echo; read -r PSK; stty echo; echo
-umask 077; wpa_passphrase "$SSID" "$PSK" | grep -v '#psk' > /run/wifi.conf; unset PSK
+case "$SSID" in
+  *[!0-9]*) ;;
+  *) SSID=$(sed -n "${SSID:-0}p" /run/ssids 2>/dev/null | cut -c5-)
+     SSID=$(printf '%b' "$SSID") ;;   # iw prints special characters (the curly ' in "Someone's iPhone") as \xe2\x80\x99
+esac
+[ -n "$SSID" ] || { echo "That number is not in the list. Type wifi to try again."; exit 1; }
+echo "Using: $SSID"
+printf 'Password (hidden): '; trap 'stty echo; echo; exit 1' INT TERM; stty -echo; read -r PSK; stty echo; trap - INT TERM; echo
+umask 077; { echo 'ctrl_interface=/run/wpa_supplicant'; printf '%s\n' "$PSK" | wpa_passphrase "$SSID" | grep -v '#psk'; } > /run/wifi.conf; unset PSK
 pkill wpa_supplicant 2>/dev/null; sleep 1
 wpa_supplicant -B -i wlan0 -c /run/wifi.conf || exit 1
 echo "connecting..."; for i in $(seq 1 20); do wpa_cli -i wlan0 status 2>/dev/null | grep -q wpa_state=COMPLETED && break; sleep 1; done
 wpa_cli -i wlan0 status | grep -E 'wpa_state|^ssid' 
+if [ -f /run/persist ] && wpa_cli -i wlan0 status | grep -q wpa_state=COMPLETED; then cp /run/wifi.conf /etc/wifi.conf; chmod 600 /etc/wifi.conf; echo "Saved - it reconnects by itself after a restart (wifi forget = remove)."; fi
 udhcpc -i wlan0 -q -n -t 15 -T 3 && ip -4 a show wlan0 | grep inet && ping -c 3 -W 3 1.1.1.1

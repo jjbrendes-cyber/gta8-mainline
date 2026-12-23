@@ -1,0 +1,4 @@
+#!/bin/sh
+# show / hide the on-screen keyboard (wvkbd in the base, musl: toggle = signal 35, NOT glibc's RTMIN 34, which kills it)
+pgrep -f '^wvkbd|/wvkbd' >/dev/null && exec pkill -35 -f '^wvkbd|/wvkbd'
+exec base sh -c 'S=$(ls /run/user/1000/sway-ipc.*.sock | head -1); su -s /bin/sh jake -c "SWAYSOCK=$S swaymsg exec \"wvkbd-mobintl -L 220 -H 280\""'

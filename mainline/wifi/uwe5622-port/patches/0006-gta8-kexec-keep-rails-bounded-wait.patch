@@ -1,0 +1,65 @@
+diff -ruN a/unisocwcn/platform/gta8_board.c b/unisocwcn/platform/gta8_board.c
+--- a/unisocwcn/platform/gta8_board.c	2026-12-20 21:00:18.036804652 -0600
++++ b/unisocwcn/platform/gta8_board.c	2026-12-20 21:00:18.885449083 -0600
+@@ -20,6 +20,7 @@
+  *	gta8_pmic=0      do not touch the PMIC (only log the registers)
+  *	gta8_pmic_off=1  also switch the rails off in chip_power_off()
+  */
++#include <linux/kexec.h>
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+@@ -227,6 +228,21 @@
+ 		return NOTIFY_DONE;
+ 	ret = sprdwcn_bus_reg_write(GTA8_CP_RESET_REG, &val, 4);
+ 	pr_info(GTA8_TAG "reboot: CP2 back in reset (ret %d)\n", ret);
++	/*
++	 * Dec 20, test 137: on a kexec into another mainline kernel, cutting
++	 * vddwcn here left the chip unpowered at the next kernel's boot, so
++	 * its pwrseq reset pulse (sdhci probe) hit a dead chip and the rail
++	 * only came back later with RST_N/CHIP_EN already high: CP2 booted
++	 * but mem_pd/pub-int and the data path never worked (no wlan0).
++	 * The 4.14 kernel hands over with vddwcn ON and CP2 in reset, and the
++	 * next kernel's pwrseq pulse then resets a powered chip (proven in
++	 * every UT->mainline jump). Do the same on kexec; normal reboots keep
++	 * the vendor shutdown state below.
++	 */
++	if (kexec_in_progress) {
++		pr_info(GTA8_TAG "kexec: CP2 in reset, vddwcn + wifipa kept ON (like the 4.14 handoff)\n");
++		return NOTIFY_DONE;
++	}
+ 	m = gta8_find_pmic();
+ 	if (m) {
+ 		gta8_rails_off(m);
+diff -ruN a/unisocwcn/sdio/sdiohal_main.c b/unisocwcn/sdio/sdiohal_main.c
+--- a/unisocwcn/sdio/sdiohal_main.c	2026-12-20 21:00:18.144744390 -0600
++++ b/unisocwcn/sdio/sdiohal_main.c	2026-12-20 21:00:18.887474030 -0600
+@@ -1845,12 +1845,22 @@
+ 	atomic_set(&p_data->xmit_start, 0);
+ #endif
+ 	xmit_cnt = atomic_read(&p_data->xmit_cnt);
+-	while ((xmit_cnt > 0) &&
+-		(xmit_cnt < SDIOHAL_REMOVE_CARD_VAL)) {
+-		usleep_range(1000, 2000);
+-		xmit_cnt = atomic_read(&p_data->xmit_cnt);
+-		sdiohal_info("%s wait xmit_cnt:%d\n",
+-			     __func__, xmit_cnt);
++	{
++		/* gta8 (test 137): was unbounded and logged every 1-2 ms forever */
++		unsigned long gta8_end = jiffies + msecs_to_jiffies(3000);
++
++		if ((xmit_cnt > 0) && (xmit_cnt < SDIOHAL_REMOVE_CARD_VAL))
++			sdiohal_info("%s wait xmit_cnt:%d\n", __func__, xmit_cnt);
++		while ((xmit_cnt > 0) &&
++			(xmit_cnt < SDIOHAL_REMOVE_CARD_VAL)) {
++			if (time_after(jiffies, gta8_end)) {
++				pr_err("sdiohal: %s xmit_cnt %d still busy after 3 s - giving up the wait\n",
++				       __func__, xmit_cnt);
++				break;
++			}
++			usleep_range(1000, 2000);
++			xmit_cnt = atomic_read(&p_data->xmit_cnt);
++		}
+ 	}
+ 
+ 	sdiohal_info("%s wait xmit_cnt end\n", __func__);

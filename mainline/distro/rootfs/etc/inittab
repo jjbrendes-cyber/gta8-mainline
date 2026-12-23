@@ -2,5 +2,5 @@
 ::sysinit:/etc/distro/boot.sh
 ::respawn:/etc/distro/session.sh
 tty2::respawn:/sbin/getty 38400 tty2
-::ctrlaltdel:/sbin/reboot -f
-::shutdown:/bin/sync
+::ctrlaltdel:/sbin/reboot
+::shutdown:/etc/distro/shutdown.sh

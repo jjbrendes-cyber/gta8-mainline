@@ -1,0 +1,8 @@
+#!/bin/sh
+# /usr/local/bin/foot in the base: the image restores /etc/distro at every start, so the first terminal of a session also
+# starts the Debian desktop. Not needed once an image has the "desktop" line in session.sh. Off: touch /etc/no-desktop
+M=/run/user/1000/desktop.started
+if [ -x /usr/local/bin/desktop ] && [ ! -e /etc/no-desktop ] && [ ! -e $M ] && ! grep -q local/bin/desktop /run/distro/sway.conf; then
+  touch $M; (setsid /usr/local/bin/desktop </dev/null >/dev/null 2>&1 &)
+fi
+exec /usr/bin/foot "$@"

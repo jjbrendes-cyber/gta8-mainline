@@ -3,7 +3,7 @@
 # UBports Sep 20 boot.img byte-for-byte, and the unsigned AVB hash footer is regenerated with the
 # original's settings + salt. Also writes an UNDO tar with the untouched original boot.img.
 set -e
-W=~/code/kexec-build/bootimg; OUT=/path/to/flash
+W=~/code/kexec-build/bootimg; OUT=/path/to/gta8-port/flash
 SW=/path/to/gta8-mainline/mainline/swap-kernel.py
 AVB=~/code/ubports-build/downloads/avb/avbtool.py
 SALT=46c54a087906c8b2dca85f728f764c0e37b9ad081ef06a896ed7e2abaa2ba1b9   # same as the original footer

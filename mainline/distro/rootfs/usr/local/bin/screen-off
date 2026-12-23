@@ -1,0 +1,9 @@
+#!/bin/sh
+# screen-off = show   screen-off 5 = dark after 5 minutes without a touch or key   screen-off never
+[ "$(id -u)" = 0 ] || exec doas "$0" "$@"
+C=/etc/gta8-idle
+case "$1" in
+  never|0) echo 0 > $C; echo "The screen stays on." ;;
+  [1-9]|[1-9][0-9]) echo $(($1*60)) > $C; echo "The screen goes dark after $1 minutes." ;;
+  *) s=$(cat $C 2>/dev/null || echo 300); [ "$s" = 0 ] && echo "The screen stays on." || echo "The screen goes dark after $((s/60)) minutes."; echo "Use: screen-off MINUTES | never" ;;
+esac

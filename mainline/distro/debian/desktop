@@ -1,0 +1,22 @@
+#!/bin/sh
+# "desktop" on the tablet: Debian (Xfce + Chicago95) on its own workspace, next to the terminal. Debian lives in
+# /media/alpine-rw/debian (inside the saved 8 GB file). desktop = start, desktop stop = close it and release the mounts.
+D=/media/alpine-rw/debian
+[ "$(id -u)" = 0 ] || exec doas "$0" "$@"
+[ -x $D/usr/local/bin/tablet-desktop ] || { echo "Debian is not installed"; exit 1; }
+S="su -s /bin/sh jake -c"; export XDG_RUNTIME_DIR=/run/user/1000
+export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock 2>/dev/null | head -1)
+if [ "$1" = stop ]; then
+  pkill -x xfce4-session; sleep 2; pkill -x Xwayland; sleep 1
+  for m in tmp run dev/shm dev/pts dev sys proc; do umount $D/$m 2>/dev/null; done; exit 0
+fi
+[ -x /usr/local/bin/usb-heal ] && { pgrep -f /usr/local/bin/usb-heal >/dev/null || setsid /usr/local/bin/usb-heal </dev/null >/dev/null 2>&1 & }   # repairs a silent USB stall
+pgrep -x Xwayland >/dev/null && { $S "swaymsg workspace desktop" >/dev/null; exit 0; }
+m() { grep -q " $D/$2 " /proc/mounts || mount --bind /$1 $D/$2; }
+for x in proc sys dev dev/pts dev/shm run tmp; do mkdir -p $D/$x; m $x $x; done
+mkdir -p /tmp/.X11-unix; chmod 1777 /tmp/.X11-unix
+[ -s /etc/resolv.conf ] && cp /etc/resolv.conf $D/etc/resolv.conf
+( sleep 20; while pgrep -x Xwayland >/dev/null; do cmp -s /etc/resolv.conf $D/etc/resolv.conf || cp /etc/resolv.conf $D/etc/resolv.conf; sleep 10; done ) >/dev/null 2>&1 &   # Wi-Fi changes
+$S "swaymsg 'default_border none; for_window [title=\"Power\"] floating enable; workspace desktop'" >/dev/null
+$S "swaymsg bar bar-0 mode invisible" >/dev/null
+exec setsid chroot $D /usr/sbin/runuser -u jake -- /usr/local/bin/tablet-desktop </dev/null >/run/desktop.log 2>&1

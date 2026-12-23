@@ -1,0 +1,66 @@
+#!/bin/sh
+# ml-kexec-self - Flash readiness 3 rehearsal: mainline jumps into mainline (no old kernel in between).
+# Run as root from telnet/ssh in Alpine, only during a jump test Jake said yes to.
+#   ml-kexec-self [dir]    dir holds Image + k2.dtb (default: userdata kexec-work/ml2)
+#   ml-kexec-self check    only the checks, no jump
+# The second kernel's bootargs come from k2.dtb (no --command-line: ours are > 2048 chars).
+# k2.dtb should carry gta8.kexec=ml so kernel 2 can be told apart (no initrd-start marker here).
+# Safety: kernel 1's failsafe reboot notifier stops feeding and re-arms the AP wdt at <= 30 s,
+# so if kernel 2 never comes up the tablet resets back to Ubuntu Touch by itself.
+D=/media/userdata/user-data/phablet/kexec-work/ml2
+CHECK=0
+case "$1" in check) CHECK=1 ;; "") ;; *) D=$1 ;; esac
+log() { echo "ml-kexec-self: $*"; echo "ml-kexec-self: $*" > /dev/kmsg 2>/dev/null; }
+K=$(command -v kexec || echo /usr/sbin/kexec)
+fail=0
+[ -x "$K" ] || { log "no kexec binary"; fail=1; }
+[ -f "$D/Image" ] || { log "missing $D/Image"; fail=1; }
+[ -f "$D/k2.dtb" ] || { log "missing $D/k2.dtb"; fail=1; }
+[ -f "$D/SHA256SUMS" ] && (cd "$D" && sha256sum -c SHA256SUMS >/dev/null 2>&1) || { log "SHA256SUMS missing or wrong in $D"; fail=1; }
+log "kernel 1: $(uname -r) up $(cut -d' ' -f1 /proc/uptime) s; cmdline has gta8.kexec=ml: $(grep -c 'gta8.kexec=ml' /proc/cmdline)"
+log "panfrost bound: $(ls /sys/bus/platform/drivers/panfrost 2>/dev/null | grep -c gpu); renderD128: $([ -e /dev/dri/renderD128 ] && echo yes || echo no)"
+log "pmwdt last: $(dmesg | grep 'gta8-pmwdt: t=' | tail -1)"
+# arm64 kexec needs PSCI CPU_OFF for the secondary cores - never tried on this tablet: try one core first
+if [ -w /sys/devices/system/cpu/cpu7/online ]; then
+	if echo 0 > /sys/devices/system/cpu/cpu7/online; then
+		sleep 1; log "cpu7 offline OK ($(cat /sys/devices/system/cpu/online))"
+		echo 1 > /sys/devices/system/cpu/cpu7/online && log "cpu7 back online"
+	else
+		log "cpu7 offline FAILED - PSCI CPU_OFF problem, not jumping"; fail=1
+	fi
+else
+	log "no cpu7 online file (HOTPLUG_CPU?) - not jumping"; fail=1
+fi
+# kexec_load (-c), never the file syscall: that one ignores --dtb and drops every bootarg (checker, Dec 20).
+# Dry load with debug output to prove the dtb is the one used; then unload.
+if [ $fail = 0 ]; then
+	if "$K" -c -d -l "$D/Image" --dtb="$D/k2.dtb" > /tmp/kexec-dry.txt 2>&1 && grep -qi "dtb" /tmp/kexec-dry.txt; then
+		log "dry load OK: $(grep -i 'dtb' /tmp/kexec-dry.txt | head -2 | tr '\n' ' ')"
+	else
+		log "dry load FAILED: $(tail -3 /tmp/kexec-dry.txt | tr '\n' ' ')"; fail=1
+	fi
+	"$K" -u >/dev/null 2>&1
+fi
+[ $fail = 0 ] || { log "checks FAILED"; exit 1; }
+[ $CHECK = 1 ] && { log "checks OK (check only)"; exit 0; }
+# stop the GPU user first: gta8-gpu restores the GPU at device_shutdown on kexec
+touch /run/session.gaveup
+pkill sway; pkill -f wvkbd; pkill foot
+for i in 1 2 3 4 5; do pgrep sway >/dev/null || break; sleep 1; done
+pgrep sway >/dev/null && { log "sway still running - not jumping"; exit 1; }
+log "sway stopped"
+# panfrost has no .shutdown: unbind it so nothing touches the GPU after gta8-gpu restores (power-gates) it
+for d in /sys/bus/platform/drivers/panfrost/*.gpu; do
+	[ -e "$d" ] || continue
+	echo "${d##*/}" > /sys/bus/platform/drivers/panfrost/unbind || { log "panfrost unbind FAILED - not jumping"; exit 1; }
+	log "panfrost unbound (${d##*/})"
+done
+"$K" -c -l "$D/Image" --dtb="$D/k2.dtb" || { log "kexec -l failed"; exit 1; }
+log "kernel 2 loaded"
+# kexec -e unmounts nothing: make userdata clean (it is ro,noload already; this is belt and braces)
+sync; mount -o remount,ro /media/userdata 2>/dev/null; sync
+log "kexec -e now (kernel 1 log ends here; read kernel 2 over telnet)"
+sleep 1
+"$K" -e
+log "kexec -e returned - did not jump"
+exit 1

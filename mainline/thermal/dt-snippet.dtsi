@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Tab A8 temperature sensors (3 controllers, 12 sensors), values from the live 4.14 DT. Appended after the GPU snippet.
+ * Limits: GPU slows down from 80 C (CPU cooling comes with the cpufreq driver); 105 C trips are log-only ("hot")
+ * because one bad sample would power off: /etc/distro/heat-guard.sh powers off after 3 readings >= 105 C in a row.
+ * The controllers' own hardware cut-off is programmed at 120 C.
+ */
+/ {
+	gta8_efuse: efuse@800 {
+		compatible = "samsung,gta8-cache-efuse";
+		reg = <0x0 0x800 0x0 0x3ff>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		thm0_sign: thm0-sign@38 { reg = <0x38 0x1>; bits = <0 1>; };
+		thm0_ratio: thm0-ratio@38 { reg = <0x38 0x1>; bits = <1 7>; };
+		thm1_sign: thm1-sign@3c { reg = <0x3c 0x1>; bits = <0 1>; };
+		thm1_ratio: thm1-ratio@3c { reg = <0x3c 0x1>; bits = <1 7>; };
+		thm2_sign: thm2-sign@3e { reg = <0x3e 0x1>; bits = <0 1>; };
+		thm2_ratio: thm2-ratio@3e { reg = <0x3e 0x1>; bits = <1 7>; };
+		thm0_s0: thm0-sen0@39 { reg = <0x39 0x1>; };
+		thm0_s1: thm0-sen1@41 { reg = <0x41 0x1>; };
+		thm0_s2: thm0-sen2@40 { reg = <0x40 0x1>; };
+		thm0_s3: thm0-sen3@43 { reg = <0x43 0x1>; };
+		thm0_s4: thm0-sen4@42 { reg = <0x42 0x1>; };
+		thm1_s0: thm1-sen0@3d { reg = <0x3d 0x1>; };
+		thm1_s1: thm1-sen1@2f { reg = <0x2f 0x1>; };
+		thm1_s2: thm1-sen2@2e { reg = <0x2e 0x1>; };
+		thm1_s3: thm1-sen3@29 { reg = <0x29 0x1>; };
+		thm1_s4: thm1-sen4@28 { reg = <0x28 0x1>; };
+		thm1_s5: thm1-sen5@2b { reg = <0x2b 0x1>; };
+		thm2_s0: thm2-sen0@3f { reg = <0x3f 0x1>; };
+	};
+};
+
+&aon {
+	gta8_thm0: thermal@200000 {
+		compatible = "sprd,ums512-thermal";
+		reg = <0x200000 0x10000>;
+		clocks = <&aonapb_gate CLK_THM0_EB>;
+		clock-names = "enable";
+		#thermal-sensor-cells = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		nvmem-cells = <&thm0_sign>, <&thm0_ratio>;
+		nvmem-cell-names = "thm_sign_cal", "thm_ratio_cal";
+		sensor@0 { reg = <0>; nvmem-cells = <&thm0_s0>; nvmem-cell-names = "sen_delta_cal"; };
+		sensor@1 { reg = <1>; nvmem-cells = <&thm0_s1>; nvmem-cell-names = "sen_delta_cal"; };
+		sensor@2 { reg = <2>; nvmem-cells = <&thm0_s2>; nvmem-cell-names = "sen_delta_cal"; };
+		sensor@3 { reg = <3>; nvmem-cells = <&thm0_s3>; nvmem-cell-names = "sen_delta_cal"; };
+		sensor@4 { reg = <4>; nvmem-cells = <&thm0_s4>; nvmem-cell-names = "sen_delta_cal"; };
+	};
+	gta8_thm1: thermal@210000 {
+		compatible = "sprd,ums512-thermal";
+		reg = <0x210000 0x10000>;
+		clocks = <&aonapb_gate CLK_THM1_EB>;
+		clock-names = "enable";
+		#thermal-sensor-cells = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		nvmem-cells = <&thm1_sign>, <&thm1_ratio>;
+		nvmem-cell-names = "thm_sign_cal", "thm_ratio_cal";
+		sensor@0 { reg = <0>; nvmem-cells = <&thm1_s0>; nvmem-cell-names = "sen_delta_cal"; };
+		sensor@1 { reg = <1>; nvmem-cells = <&thm1_s1>; nvmem-cell-names = "sen_delta_cal"; };
+		sensor@2 { reg = <2>; nvmem-cells = <&thm1_s2>; nvmem-cell-names = "sen_delta_cal"; };
+		sensor@3 { reg = <3>; nvmem-cells = <&thm1_s3>; nvmem-cell-names = "sen_delta_cal"; };
+		sensor@4 { reg = <4>; nvmem-cells = <&thm1_s4>; nvmem-cell-names = "sen_delta_cal"; };
+		sensor@5 { reg = <5>; nvmem-cells = <&thm1_s5>; nvmem-cell-names = "sen_delta_cal"; };
+	};
+	gta8_thm2: thermal@220000 {
+		compatible = "sprd,ums512-thermal";
+		reg = <0x220000 0x10000>;
+		clocks = <&aonapb_gate CLK_THM2_EB>;
+		clock-names = "enable";
+		#thermal-sensor-cells = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		nvmem-cells = <&thm2_sign>, <&thm2_ratio>;
+		nvmem-cell-names = "thm_sign_cal", "thm_ratio_cal";
+		sensor@0 { reg = <0>; nvmem-cells = <&thm2_s0>; nvmem-cell-names = "sen_delta_cal"; };
+	};
+};
+
+/ {
+	thermal-zones {
+		big0-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm0 0>;
+			trips {
+				big0_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				big0_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+		};
+		big1-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm0 1>;
+			trips {
+				big1_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				big1_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+		};
+		big2-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm0 2>;
+			trips {
+				big2_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				big2_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+		};
+		lit0-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm0 3>;
+			trips {
+				lit0_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				lit0_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+		};
+		lit1-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm0 4>;
+			trips {
+				lit1_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				lit1_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+		};
+		gpu-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm1 0>;
+			trips {
+				gpu_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				gpu_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+			cooling-maps {
+				map0 { trip = <&gpu_hot>; cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; };
+			};
+		};
+		lit2-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm1 1>;
+			trips {
+				lit2_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				lit2_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+		};
+		lit3-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm1 2>;
+			trips {
+				lit3_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				lit3_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+		};
+		lit4-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm1 3>;
+			trips {
+				lit4_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				lit4_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+		};
+		lit5-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm1 4>;
+			trips {
+				lit5_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				lit5_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+		};
+		cputop-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm1 5>;
+			trips {
+				cputop_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				cputop_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+		};
+		gpulit2-thermal {
+			polling-delay-passive = <200>;
+			polling-delay = <1000>;
+			thermal-sensors = <&gta8_thm2 0>;
+			trips {
+				gpulit2_hot: hot { temperature = <80000>; hysteresis = <3000>; type = "passive"; };
+				gpulit2_crit: crit { temperature = <105000>; hysteresis = <2000>; type = "hot"; };
+			};
+			cooling-maps {
+				map0 { trip = <&gpulit2_hot>; cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; };
+			};
+		};
+	};
+};

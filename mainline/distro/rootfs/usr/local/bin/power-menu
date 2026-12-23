@@ -1,0 +1,9 @@
+#!/bin/sh
+# Power key: small terminal menu (swaynag buttons do not react to touch, Dec 22). Pressing the key again closes it.
+if [ "$1" = menu ]; then
+  printf '\n  Power\n\n  1) Shut down\n  2) Restart\n  3) Cancel\n\n  Type 1, 2 or 3 and Enter: '; read -r a
+  case "$a" in 1) echo "  Shutting down..."; doas /sbin/poweroff; sleep 30 ;; 2) echo "  Restarting..."; doas /sbin/reboot; sleep 30 ;; esac
+  exit 0
+fi
+pkill -f 'foot -a power-menu' && exit 0
+exec foot -a power-menu -T Power "$0" menu

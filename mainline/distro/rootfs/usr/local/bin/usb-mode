@@ -1,0 +1,45 @@
+#!/bin/sh
+# The USB port switches by itself (/etc/distro/usb-auto.sh). By hand, and then it stays that way until "auto" or a restart:
+# usb-mode hub    = power a hub, keyboard, mouse    usb-mode laptop = laptop link    usb-mode auto = by itself again
+[ "$(id -u)" = 0 ] || exec doas "$0" "$@"
+P=/sys/module/gta8_musb/parameters/mode; D=/sys/bus/platform/drivers/gta8-musb; G=/sys/kernel/config/usb_gadget/g1
+log() { echo "distro: usb-mode: $*" > /dev/kmsg; }
+Q=0; [ "$1" = -q ] && { Q=1; shift; }   # -q = called by usb-auto.sh
+[ -w $P ] || { echo "This image cannot switch the USB port."; exit 1; }
+case "$1" in hub) M=host ;; laptop) M=gadget ;;
+  auto) rm -f /run/usb-mode.manual; echo "The USB port switches by itself again."; exit 0 ;;
+  *) echo "USB port: $(grep -q host $P && echo hub || echo laptop) mode, $([ -f /run/usb-mode.manual ] && echo set by hand || echo automatic). Use: usb-mode hub | laptop | auto"; exit 0 ;; esac
+[ $Q = 1 ] || touch /run/usb-mode.manual
+DEV=$(ls $D | grep -E '^[0-9a-f]+\.usb|usb@' | head -n1); [ -n "$DEV" ] || DEV=$(cat /run/usb-mode.dev 2>/dev/null)
+[ -n "$DEV" ] || { echo "USB driver not found."; exit 1; }
+if grep -q $M $P && [ -e $D/$DEV ] && { [ $M = host ] || grep -q configured /sys/class/udc/*/state; }; then
+  echo "Already in $1 mode."; exit 0
+fi
+echo "$DEV" > /run/usb-mode.dev; log "$DEV -> $M"
+rm -f /run/usb-mode.done
+# detached: when this runs over the USB link itself, the link goes away halfway
+setsid sh -c "
+  exec 9>/run/usb-mode.lock; flock 9   # one switch at a time
+  echo '' > $G/UDC; [ $M = host ] && sleep 1
+  echo $M > $P
+  [ -e $D/$DEV ] && echo $DEV > $D/unbind; sleep 1
+  echo $DEV > $D/bind || echo 'distro: usb-mode: bind FAILED' > /dev/kmsg
+  R=fail
+  if [ $M = gadget ]; then
+    for i in 1 2 3 4 5; do U=\$(ls /sys/class/udc | head -n1); [ -n \"\$U\" ] && break; sleep 1; done
+    [ -n \"\$U\" ] && echo \$U > $G/UDC && R=ok; sleep 1; ifconfig usb0 10.15.19.82 netmask 255.255.255.0 up
+    pgrep udhcpd >/dev/null || busybox-extras udhcpd /etc/udhcpd.conf 9>&- || udhcpd /etc/udhcpd.conf 9>&-
+  else
+    for i in 1 2 3 4 5; do ls -d /sys/bus/usb/devices/usb[0-9]* >/dev/null 2>&1 && [ -e $D/$DEV ] && R=ok && break; sleep 1; done
+  fi
+  echo \"distro: usb-mode: \$R\" > /dev/kmsg; echo \$R > /run/usb-mode.done" </dev/null >/dev/null 2>&1 &
+for i in $(seq 15); do sleep 1; [ -s /run/usb-mode.done ] && break; done
+[ "$(cat /run/usb-mode.done 2>/dev/null)" = ok ] || { echo "Switching FAILED. Restart the tablet to get laptop mode back."; exit 1; }
+[ $Q = 1 ] && exit 0
+if [ $M = host ]; then
+  echo "Hub mode. Now unplug the laptop cable, then plug in the hub (no charger or computer on the hub)."
+  echo "Waiting up to 2 minutes for a keyboard or mouse..."
+  for i in $(seq 60); do sleep 2; N=$(grep -c 'Phys=usb-' /proc/bus/input/devices); [ "$N" -gt 0 ] && { grep -B1 'Phys=usb-' /proc/bus/input/devices | sed -n 's/^N: Name=//p' | sort -u; echo "Found."; exit 0; }; done
+  dmesg | grep -E "OTG boost|VBUS boost|external 5 V|no vbus-supply" | tail -n2 | cut -c1-120
+  echo "Nothing found. 'usb-mode laptop' or a restart goes back."
+else echo "Laptop mode. Plug the cable into the laptop."; fi

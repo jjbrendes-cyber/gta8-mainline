@@ -40,8 +40,9 @@
 #include "musb_host.h"
 
 static char *gta8_mode = "gadget";
-module_param_named(mode, gta8_mode, charp, 0444);
-MODULE_PARM_DESC(mode, "gadget (default) or host");
+/* writable: "usb-mode hub|laptop" sets it, then unbinds + binds the driver (Dec 22) */
+module_param_named(mode, gta8_mode, charp, 0644);
+MODULE_PARM_DESC(mode, "gadget (default) or host; read when the driver binds");
 static unsigned int gta8_vbus_wait = 420;
 static bool gta8_restart_session = true;
 module_param_named(restart_session, gta8_restart_session, bool, 0444);
@@ -57,10 +58,15 @@ module_param_named(role_retries, gta8_role_retries, uint, 0444);
 static bool gta8_typec = true;
 module_param_named(typec, gta8_typec, bool, 0444);
 static char *gta8_typec_mode = "";
+/* automatic hub/laptop switching (Dec 22): DRP in both modes from the first tick on, so the block reports what is
+ * plugged in; /etc/distro/usb-auto.sh reads typec_state and calls usb-mode. 0 = DRP in hub mode only. */
+static bool gta8_tc_auto = true;
+module_param_named(typec_auto, gta8_tc_auto, bool, 0444);
 module_param_named(typec_mode, gta8_typec_mode, charp, 0444);
 module_param_named(vbus_wait, gta8_vbus_wait, uint, 0444);
 MODULE_PARM_DESC(vbus_wait, "host: seconds to keep retrying the OTG boost while an external 5 V source is plugged in");
 static bool gta8_host;
+static bool gta8_was_host;	/* the PHY still has the host settings */
 #else
 #define GTA8_HOST 0
 #endif
@@ -76,6 +82,7 @@ static bool gta8_host;
 #define SPRD_CHN_EN			BIT(0)
 
 static struct musb *gta8_dbg_musb;
+static bool gta8_shut;	/* set by .shutdown (kexec): no new RX DMA after that */
 static unsigned long gta8_cnt_usb, gta8_cnt_tx, gta8_cnt_rx, gta8_cnt_none;
 
 static void gta8_dbg_fn(struct work_struct *w)
@@ -109,6 +116,9 @@ static DECLARE_DELAYED_WORK(gta8_dbg_work2, gta8_dbg_fn);
  * to catch what flipped the controller to host in test 90 (devctl 0x99 = B-device in tests 91-94) */
 static void __iomem *gta8_dbg_aon, *gta8_dbg_g2;
 static unsigned int gta8_role_ticks;
+static bool gta8_kick;	/* back from hub mode: the controller must see VBUS drop and return before it starts a session */
+static unsigned int gta8_kick_tries;
+static void gta8_vbus_kick(void);
 static u32 gta8_role_last[6];
 static void gta8_role_fn(struct work_struct *w);
 static DECLARE_DELAYED_WORK(gta8_role_work, gta8_role_fn);
@@ -133,6 +143,12 @@ static void gta8_role_fn(struct work_struct *w)
 			pr_info("gta8-usb: role t=%us devctl 0x%02x power 0x%02x otgext 0x%02x | aon208 0x%08x g2_58 0x%08x g2_60 0x%08x g2_74 0x%08x intrusbe 0x%02x\n",
 				gta8_role_ticks, v[0] & 0xff, (v[0] >> 8) & 0xff, v[0] >> 16, v[1], v[2], v[3], v[4], v[5]);
 			memcpy(gta8_role_last, v, sizeof(v));
+		}
+		if (gta8_kick && m->softconnect) {
+			if ((v[0] & MUSB_DEVCTL_SESSION) || gta8_kick_tries++ >= 5)
+				gta8_kick = false;
+			else
+				gta8_vbus_kick();
 		}
 #if GTA8_HOST
 		gta8_host_tick(v[0] & 0xff);
@@ -214,6 +230,8 @@ struct gta8_musb {
 #if GTA8_HOST
 	struct regulator *vbus;
 	struct delayed_work vbus_work;
+	struct delayed_work vbus_watch;
+	int watch_hit, watch_miss, pd_seen;
 	unsigned int vbus_tries;
 	bool vbus_on;
 #endif
@@ -239,6 +257,16 @@ static int adi_write(void __iomem *adi, u32 reg, u32 val)
 		return -EBUSY;
 	writel(val, adi + ADI_SLAVE_OFFSET + reg);
 	return 0;
+}
+
+static void gta8_vbus_kick(void)
+{
+	rmw(gta8_dbg_aon, AON_OTG_PHY_TEST, AON_OTG_VBUS_VALID_PHYREG, 0);
+	rmw(gta8_dbg_g2, G2_UTMI_CTL1, G2_VBUSVLDEXT, 0);
+	msleep(1000);
+	rmw(gta8_dbg_aon, AON_OTG_PHY_TEST, AON_OTG_VBUS_VALID_PHYREG, AON_OTG_VBUS_VALID_PHYREG);
+	rmw(gta8_dbg_g2, G2_UTMI_CTL1, G2_VBUSVLDEXT, G2_VBUSVLDEXT);
+	pr_info("gta8-usb: vbus-valid dropped + raised for a new session\n");
 }
 
 static int gta8_usb_power_on(struct device *dev, struct gta8_musb *g)
@@ -276,6 +304,21 @@ static int gta8_usb_power_on(struct device *dev, struct gta8_musb *g)
 	rmw(g->aon, AON_APB_RST1, AON_OTG_PHY_SOFT_RST | AON_OTG_UTMI_SOFT_RST, 0);
 	usleep_range(2000, 3000);
 #if GTA8_HOST
+	if (!gta8_host && gta8_was_host) {
+		/* sprd_hostphy_set(0), same writes as in gta8_role_cycle_run */
+		rmw(g->aon, AON_OTG_PHY_CTRL, AON_USB2_PHY_IDDIG, AON_USB2_PHY_IDDIG);
+		rmw(g->g2, G2_UTMI_CTL2, G2_DMDP_PULLDOWN, 0);
+		rmw(g->g2, G2_UTMI_CTL1, G2_UTMI_RESERVED, 0);
+		dev_info(dev, "gta8-usb: phy back to device mode\n");
+	}
+	gta8_was_host = gta8_host;
+	{
+		static bool bound_before;	/* every bind but the first can be left without a session */
+
+		gta8_kick = bound_before && !gta8_host;
+		gta8_kick_tries = 0;
+		bound_before = true;
+	}
 	if (gta8_host) {
 		/* Samsung phy-sprd-sharkl5.c sprd_hostphy_set(on): A-device + 15k host pulldowns */
 		rmw(g->aon, AON_OTG_PHY_CTRL, AON_USB2_PHY_IDDIG, 0);
@@ -350,6 +393,7 @@ static struct musb_hdrc_config gta8_musb_host_config = {
 #define CH_ST_LLIST		BIT(18)
 #define CH_ST_START		BIT(19)
 #define CH_ST_CLEAR		BIT(21)
+#define CH_CLR_TX		(BIT(24) | BIT(25) | BIT(26) | BIT(27))
 #define CH_CLR_ALL		(BIT(24) | BIT(25) | BIT(26) | BIT(27) | BIT(28))
 
 struct gta8_rx {
@@ -374,7 +418,7 @@ static int gta8_rx_start(struct musb *musb, struct musb_ep *mep, struct musb_req
 	dma_addr_t d, nd;
 	u32 *node;
 
-	if (!ep || ep > 15 || !gta8_nodes || r->length > 0xfffc)
+	if (gta8_shut || !ep || ep > 15 || !gta8_nodes || r->length > 0xfffc)
 		return -EINVAL;
 	if (gta8_rx[ep].req)
 		return 0;	/* one in flight; the next starts on completion */
@@ -413,6 +457,52 @@ static int gta8_rx_start(struct musb *musb, struct musb_ep *mep, struct musb_req
 	return 0;
 }
 
+/* The gadget core drops its requests (unplug, bus reset, disable): stop the channel and forget the transfer.
+ * Re-plug bug (Dec 22 2026): after a re-enable the first packet's rx irq must reach musb_g_rx() -> rxstate() ->
+ * rx_start, but our irq handler hid it because the ep was still marked in gta8_rx_dma_eps (and the stale request
+ * would have blocked rx_start too) - so the host got one packet out and then stalled. musb->lock held. */
+static void gta8_rx_dma_off(struct musb *musb, u8 ep)
+{
+	void __iomem *epio = musb->endpoints[ep].regs;
+	u16 csr = musb_readw(epio, MUSB_RXCSR);
+
+	csr &= ~(MUSB_RXCSR_DMAENAB | MUSB_RXCSR_AUTOCLEAR);
+	musb_writew(epio, MUSB_RXCSR, csr | MUSB_RXCSR_P_WZC_BITS);	/* DMAENAB off before DMAMODE */
+	csr &= ~MUSB_RXCSR_DMAMODE;
+	musb_writew(epio, MUSB_RXCSR, csr | MUSB_RXCSR_P_WZC_BITS);
+	gta8_rx_dma_eps &= ~BIT(ep);	/* the next packet's irq starts rx again */
+}
+
+static void gta8_rx_abort(struct musb *musb, u8 ep)
+{
+	struct gta8_rx *x;
+	void __iomem *m = musb->mregs, *epio;
+	int n = ep + 15, t = 2000;
+	u16 csr;
+
+	if (!ep || ep > 15)
+		return;
+	gta8_rx_dma_eps &= ~BIT(ep);
+	x = &gta8_rx[ep];
+	if (!x->req)
+		return;
+	epio = musb->endpoints[ep].regs;
+	writel(readl(m + SPRD_CH(n)) | BIT(15), m + SPRD_CH(n));
+	while (!(readl(m + SPRD_CH(n) + 0x8) & CH_ST_CLEAR) && --t)
+		udelay(1);
+	writel(0, m + SPRD_CH(n));
+	writel(0, m + SPRD_CH(n) + 0x4);
+	writel(0, m + SPRD_CH(n) + 0x14);
+	writel((readl(m + SPRD_CH(n) + 0x8) & ~SPRD_CHN_INT_EN_ALL) | CH_CLR_ALL, m + SPRD_CH(n) + 0x8);
+	gta8_rx_dma_off(musb, ep);
+	csr = musb_readw(epio, MUSB_RXCSR);
+	if (csr & MUSB_RXCSR_RXPKTRDY)
+		musb_writew(epio, MUSB_RXCSR, csr | MUSB_RXCSR_P_WZC_BITS | MUSB_RXCSR_FLUSHFIFO);
+	dma_unmap_single(musb->controller, x->buf, x->len, DMA_FROM_DEVICE);
+	x->req = NULL;
+	pr_info_ratelimited("gta8-usb: rx ep%d dma stopped (%s)\n", ep, t ? "clear ok" : "clear timeout");
+}
+
 static void gta8_rx_done(struct musb *musb, int ep)
 {
 	struct gta8_rx *x = &gta8_rx[ep];
@@ -427,6 +517,9 @@ static void gta8_rx_done(struct musb *musb, int ep)
 	x->req = NULL;
 	if (next_request(mep) != req) {
 		pr_info("gta8-usb: rx dma done for a request no longer queued (ep%d)\n", ep);
+		req = next_request(mep);
+		if (!req || !mep->desc || gta8_rx_start(musb, mep, req))
+			gta8_rx_dma_off(musb, ep);
 		return;
 	}
 	req->request.actual = rem <= x->len ? x->len - rem : 0;
@@ -435,8 +528,167 @@ static void gta8_rx_done(struct musb *musb, int ep)
 			req->request.actual, 16, req->request.buf);
 	musb_g_giveback(mep, &req->request, 0);
 	req = next_request(mep);
-	if (req && mep->desc)
-		gta8_rx_start(musb, mep, req);
+	if (!req || !mep->desc || gta8_rx_start(musb, mep, req))
+		gta8_rx_dma_off(musb, ep);	/* queue empty: do not stay deaf */
+}
+
+/* ---- gadget TX through the Unisoc DMA (channel = ep number), like the vendor driver (sprd_musbhsdma.c), which never
+ * writes a data endpoint's FIFO with the CPU. Found Dec 23 2026: CPU writes into the TX FIFO while an RX DMA runs
+ * damaged a few packets and then hung the USB core (host: every transfer fails, both directions; tablet: TXPKTRDY
+ * stays set) within seconds of two-way traffic; one-way sending was clean. The buffers of the network gadget are not
+ * 4-byte aligned, which the DMA needs, so short requests go through a bounce buffer. */
+#define GTA8_TX_BOUNCE		2048
+struct gta8_tx {
+	struct musb_ep *mep;
+	struct musb_request *req;
+	dma_addr_t buf;
+	bool mapped;
+};
+static struct gta8_tx gta8_tx[16];
+static u16 gta8_tx_dma_eps;
+static u8 *gta8_tx_bounce;
+static dma_addr_t gta8_tx_bounce_dma;
+static unsigned long gta8_tx_done_cnt;
+static bool gta8_txdma = true;
+module_param_named(txdma, gta8_txdma, bool, 0644);
+MODULE_PARM_DESC(txdma, "gadget TX through the Unisoc DMA (0 = CPU writes, hangs under two-way load)");
+
+static void gta8_tx_dma_off(struct musb *musb, u8 ep)
+{
+	void __iomem *epio = musb->endpoints[ep].regs;
+	u16 csr = musb_readw(epio, MUSB_TXCSR);
+
+	gta8_tx_dma_eps &= ~BIT(ep);
+	if (!(csr & (MUSB_TXCSR_DMAENAB | MUSB_TXCSR_DMAMODE | MUSB_TXCSR_AUTOSET)))
+		return;
+	csr &= ~(MUSB_TXCSR_DMAENAB | MUSB_TXCSR_AUTOSET | MUSB_TXCSR_TXPKTRDY);
+	musb_writew(epio, MUSB_TXCSR, csr | MUSB_TXCSR_P_WZC_BITS);	/* DMAENAB off before DMAMODE */
+	csr &= ~MUSB_TXCSR_DMAMODE;
+	musb_writew(epio, MUSB_TXCSR, csr | MUSB_TXCSR_P_WZC_BITS);
+}
+
+/* 0 = taken (or one is in flight already), else the core writes the FIFO itself */
+static int gta8_tx_start(struct musb *musb, struct musb_ep *mep, struct musb_request *req)
+{
+	u8 ep = req->epnum;
+	void __iomem *m = musb->mregs, *epio;
+	struct usb_request *r = &req->request;
+	u16 csr, set = MUSB_TXCSR_AUTOSET | MUSB_TXCSR_DMAMODE | MUSB_TXCSR_DMAENAB | MUSB_TXCSR_MODE;
+	bool mapped = false;
+	dma_addr_t d, nd;
+	u32 *node;
+
+	if (!ep || ep > 15)
+		return -EINVAL;
+	if (gta8_tx[ep].req)
+		return 0;
+	epio = musb->endpoints[ep].regs;
+	csr = musb_readw(epio, MUSB_TXCSR);
+	/* a zero-length packet needs the CPU path; nothing in our gadget asks for one (RNDIS pads instead) */
+	if (!gta8_txdma || gta8_shut || !gta8_nodes || !gta8_tx_bounce || !r->length || r->length > 0xfffc ||
+	    r->actual || (r->zero && !(r->length % mep->packet_sz)) || (csr & MUSB_TXCSR_P_SENDSTALL))
+		goto pio;
+	if (r->length <= GTA8_TX_BOUNCE) {
+		memcpy(gta8_tx_bounce + ep * GTA8_TX_BOUNCE, r->buf, r->length);
+		d = gta8_tx_bounce_dma + ep * GTA8_TX_BOUNCE;
+	} else {
+		if ((unsigned long)r->buf & 3)
+			goto pio;
+		d = dma_map_single(musb->controller, r->buf, r->length, DMA_TO_DEVICE);
+		if (dma_mapping_error(musb->controller, d))
+			goto pio;
+		mapped = true;
+		if ((d ^ (d + r->length - 1)) & ~(dma_addr_t)0x0fffffff) {
+			dma_unmap_single(musb->controller, d, r->length, DMA_TO_DEVICE);
+			goto pio;
+		}
+	}
+	gta8_tx[ep].mep = mep;
+	gta8_tx[ep].req = req;
+	gta8_tx[ep].buf = d;
+	gta8_tx[ep].mapped = mapped;
+	gta8_tx_dma_eps |= BIT(ep);
+
+	node = gta8_nodes + (16 + ep) * 4;
+	node[0] = lower_32_bits(d);
+	node[1] = 32 | (r->length << 16);
+	node[2] = BIT(0) | BIT(2) | (((u64)d >> 32 & 0xf) << 8);
+	node[3] = 0;
+	wmb();
+	nd = gta8_nodes_dma + (16 + ep) * 16;
+
+	if ((csr & set) != set)
+		musb_writew(epio, MUSB_TXCSR, (csr & ~MUSB_TXCSR_TXPKTRDY) | set | MUSB_TXCSR_P_WZC_BITS);
+	writel(0x8, m + SPRD_FRAG_WAIT);
+	writel(readl(m + SPRD_CH(ep) + 0x8) | CH_INTR_LLIST_EN | CH_INTR_CLEAR_EN, m + SPRD_CH(ep) + 0x8);
+	writel(lower_32_bits(nd), m + SPRD_CH(ep) + 0x14);
+	writel(((u64)nd >> 32) << 4, m + SPRD_CH(ep) + 0x18);
+	writel(0, m + SPRD_CH(ep));
+	writel(readl(m + SPRD_CH(ep) + 0x4) | SPRD_CHN_EN, m + SPRD_CH(ep) + 0x4);
+	return 0;
+pio:
+	if (gta8_txdma && !gta8_shut)
+		pr_warn_once("gta8-usb: tx ep%d by CPU: len %u zero %d csr 0x%04x\n", ep, r->length, r->zero, csr);
+	gta8_tx_dma_off(musb, ep);
+	return -EINVAL;
+}
+
+static void gta8_tx_abort(struct musb *musb, u8 ep)
+{
+	void __iomem *m = musb->mregs, *epio;
+	struct gta8_tx *x;
+	int t = 2000;
+	u16 csr;
+
+	if (!ep || ep > 15)
+		return;
+	x = &gta8_tx[ep];
+	if (!x->req) {
+		gta8_tx_dma_eps &= ~BIT(ep);
+		return;
+	}
+	writel(readl(m + SPRD_CH(ep)) | BIT(15), m + SPRD_CH(ep));
+	while (!(readl(m + SPRD_CH(ep) + 0x8) & CH_ST_CLEAR) && --t)
+		udelay(1);
+	writel(0, m + SPRD_CH(ep));
+	writel(0, m + SPRD_CH(ep) + 0x4);
+	writel(0, m + SPRD_CH(ep) + 0x14);
+	writel((readl(m + SPRD_CH(ep) + 0x8) & ~SPRD_CHN_INT_EN_ALL) | CH_CLR_ALL, m + SPRD_CH(ep) + 0x8);
+	gta8_tx_dma_off(musb, ep);
+	epio = musb->endpoints[ep].regs;
+	csr = musb_readw(epio, MUSB_TXCSR);
+	/* always, twice (like nuke()): a half-loaded packet does not show in the status bits */
+	csr = (csr & ~MUSB_TXCSR_TXPKTRDY) | MUSB_TXCSR_P_WZC_BITS | MUSB_TXCSR_FLUSHFIFO;
+	musb_writew(epio, MUSB_TXCSR, csr);
+	musb_writew(epio, MUSB_TXCSR, csr);
+	if (x->mapped)
+		dma_unmap_single(musb->controller, x->buf, x->req->request.length, DMA_TO_DEVICE);
+	x->req = NULL;
+	pr_info_ratelimited("gta8-usb: tx ep%d dma stopped (%s)\n", ep, t ? "clear ok" : "clear timeout");
+}
+
+static void gta8_tx_done(struct musb *musb, int ep)
+{
+	struct gta8_tx *x = &gta8_tx[ep];
+	struct musb_request *req = x->req;
+	struct musb_ep *mep = x->mep;
+
+	if (!req)
+		return;
+	if (x->mapped)
+		dma_unmap_single(musb->controller, x->buf, req->request.length, DMA_TO_DEVICE);
+	x->req = NULL;
+	if (next_request(mep) == req) {
+		req->request.actual = req->request.length;
+		if (gta8_tx_done_cnt++ < 4)
+			pr_info("gta8-usb: tx dma ep%d done: %u bytes\n", ep, req->request.length);
+		musb_g_giveback(mep, &req->request, 0);
+	}
+	req = mep->desc ? next_request(mep) : NULL;
+	if (req && !gta8_tx[ep].req) {
+		musb_ep_select(musb->mregs, ep);
+		musb_ep_restart(musb, req);	/* txstate() -> gta8_tx_start(), or the CPU path */
+	}
 }
 
 #if GTA8_HOST
@@ -501,7 +753,7 @@ static u16 gta8_host_rx_start(struct musb *musb, struct musb_hw_ep *hw_ep, struc
 	dma_addr_t d, nd;
 	u32 *node;
 
-	if (!gta8_host || !ep || ep > 15 || !gta8_nodes || !len || len > 0xfffc ||
+	if (gta8_shut || !gta8_host || !ep || ep > 15 || !gta8_nodes || !len || len > 0xfffc ||
 	    usb_pipeisoc(urb->pipe) || urb->num_sgs)
 		return 0;
 	if (x->urb)
@@ -680,8 +932,10 @@ static struct regmap *gta8_pmic_get(void)
 
 static int gta8_tc_mode_parse(void)
 {
+	/* A cold start leaves the block on SNK (0x20d4), so a hub never attaches; 4.14 used to leave DRP behind.
+	 * Hub mode = DRP by default (proven live Dec 22), laptop mode = as found. */
 	if (!gta8_typec_mode || !*gta8_typec_mode)
-		return -1;
+		return (gta8_host || gta8_tc_auto) ? 2 : -1;
 	if (!strcmp(gta8_typec_mode, "snk"))
 		return 0;
 	if (!strcmp(gta8_typec_mode, "src"))
@@ -716,6 +970,70 @@ static int gta8_tc_reboot(struct notifier_block *nb, unsigned long ev, void *p)
 }
 static struct notifier_block gta8_tc_reboot_nb = { .notifier_call = gta8_tc_reboot };
 
+/* leaving hub mode: Type-C mode back to how we found it */
+static void gta8_tc_restore(void)
+{
+	if (gta8_tc_auto)
+		return;		/* stays on DRP until the restart */
+	if (gta8_pmic && gta8_tc_mode_orig >= 0)
+		regmap_update_bits(gta8_pmic, TC_MODE, 3, gta8_tc_mode_orig);
+	gta8_tc_mode_orig = -1;
+}
+
+/* cat /sys/module/gta8_musb/parameters/typec_state : 5 = a hub/device is plugged in, 2 = a laptop/charger, -1 = unknown */
+static int gta8_tc_state(void)
+{
+	u32 v;
+
+	if (!gta8_pmic || gta8_tc_mode_orig < 0 || regmap_read(gta8_pmic, TC_STATUS, &v))
+		return -1;
+	return v & 0x1f;
+}
+
+/* USB Power Delivery (typec-pd/gta8-pd.ko) tells us the roles. owns = it switches the 5 V boost, we do not.
+ * Only typec_state (for usb-auto.sh) follows the PD data role; our own boost still needs the raw state 5. */
+static bool gta8_pd_on, gta8_pd_owns, gta8_pd_att, gta8_pd_src, gta8_pd_host;
+static DEFINE_MUTEX(gta8_pd_lock);	/* gta8_g against bind/unbind */
+static bool gta8_pd_is_host(void)
+{
+	return READ_ONCE(gta8_pd_on) && READ_ONCE(gta8_pd_att) && READ_ONCE(gta8_pd_host);
+}
+
+int gta8_usb_pd_update(bool active, bool owns_vbus, bool attached, bool source, bool host);
+int gta8_usb_pd_update(bool active, bool owns_vbus, bool attached, bool source, bool host)
+{
+	bool take = active && owns_vbus && !gta8_pd_owns;
+
+	WRITE_ONCE(gta8_pd_att, attached);
+	WRITE_ONCE(gta8_pd_src, source);
+	WRITE_ONCE(gta8_pd_host, host);
+	WRITE_ONCE(gta8_pd_owns, active && owns_vbus);
+	WRITE_ONCE(gta8_pd_on, active);
+	if (!take)
+		return 0;
+	mutex_lock(&gta8_pd_lock);
+	if (gta8_g) {
+		cancel_delayed_work_sync(&gta8_g->vbus_watch);
+		cancel_delayed_work_sync(&gta8_g->vbus_work);
+		if (gta8_g->vbus_on && !regulator_disable(gta8_g->vbus))
+			gta8_g->vbus_on = false;
+		schedule_delayed_work(&gta8_g->vbus_watch, HZ / 5);
+	}
+	mutex_unlock(&gta8_pd_lock);
+	pr_info("gta8-usb: the PD driver has the 5 V boost now\n");
+	return 0;
+}
+EXPORT_SYMBOL_GPL(gta8_usb_pd_update);
+
+static int gta8_tc_state_get(char *buf, const struct kernel_param *kp)
+{
+	if (READ_ONCE(gta8_pd_on) && READ_ONCE(gta8_pd_att))
+		return sprintf(buf, "%d\n", READ_ONCE(gta8_pd_host) ? 5 : 2);
+	return sprintf(buf, "%d\n", gta8_tc_state());
+}
+static const struct kernel_param_ops gta8_tc_state_ops = { .get = gta8_tc_state_get };
+module_param_cb(typec_state, &gta8_tc_state_ops, NULL, 0444);
+
 /* read-only: log the Type-C block whenever it changes (called every 1 s from the role logger) */
 static void gta8_tc_log(void)
 {
@@ -729,11 +1047,17 @@ static void gta8_tc_log(void)
 	pm = gta8_pmic_get();
 	if (!pm)
 		return;
-	gta8_tc_force(pm);
+	/* not while a cable still feeds us: a mode change could make the laptop drop its 5 V and let our boost start */
+	if (gta8_tc_auto || !gta8_host || !gta8_g || !gta8_g->vbus || gta8_g->vbus_on)
+		gta8_tc_force(pm);
 	for (i = 0; i < 7; i++)
 		if (regmap_read(pm, regs[i], &v[i]))
 			return;
 	if (!memcmp(v, gta8_tc_last, sizeof(v)))
+		return;
+	/* DRP toggles all the time while nothing is attached: one line is enough */
+	i = v[4] & 0x1f;
+	if (i != 2 && i != 5 && v[1] == gta8_tc_last[1] && (gta8_tc_last[4] & 0x1f) != 2 && (gta8_tc_last[4] & 0x1f) != 5)
 		return;
 	memcpy(gta8_tc_last, v, sizeof(v));
 	pr_info("gta8-usb: typec t=%us state %u %s%s | en 0x%x mode 0x%x int_en 0x%x int_raw 0x%x status 0x%x dbg1 0x%x (vbus_ok %u cc 0x%02x) dpdm 0x%x\n",
@@ -814,10 +1138,13 @@ static void gta8_role_cycle_run(const char *why)
 /* every 1 s from the role logger: Type-C log + retry the cycle while the controller stays a B-device */
 static void gta8_host_tick(u8 devctl)
 {
-	if (!gta8_host)
+	if (!gta8_host) {
+		if (gta8_tc_auto)
+			gta8_tc_log();
 		return;
+	}
 	gta8_tc_log();
-	if (gta8_g && gta8_g->vbus_on && gta8_role_cycle && (devctl & MUSB_DEVCTL_BDEVICE) &&
+	if (gta8_g && (gta8_g->vbus_on || gta8_pd_is_host()) && gta8_role_cycle && (devctl & MUSB_DEVCTL_BDEVICE) &&
 	    gta8_role_cycles_done && gta8_role_cycles_done <= gta8_role_retries &&
 	    time_after(jiffies, gta8_role_cycle_at + 15 * HZ))
 		gta8_role_cycle_run("retry: still B-device");
@@ -830,7 +1157,7 @@ static void gta8_vbus_fn(struct work_struct *w)
 	struct gta8_musb *g = container_of(to_delayed_work(w), struct gta8_musb, vbus_work);
 	int ret;
 
-	if (g->vbus_on || !g->vbus)
+	if (g->vbus_on || !g->vbus || READ_ONCE(gta8_pd_owns))
 		return;
 	ret = regulator_enable(g->vbus);
 	if (!ret) {
@@ -855,6 +1182,8 @@ static void gta8_vbus_fn(struct work_struct *w)
 		}
 		return;
 	}
+	if (gta8_tc_auto && ret == -EBUSY)
+		return;		/* outside 5 V: gta8_vbus_watch_fn asks again */
 	if (ret == -EBUSY && ++g->vbus_tries < gta8_vbus_wait / 2) {
 		if (g->vbus_tries % 15 == 1)
 			pr_info("gta8-usb: host: external 5 V present - unplug the PC cable (try %u)\n", g->vbus_tries);
@@ -863,6 +1192,40 @@ static void gta8_vbus_fn(struct work_struct *w)
 	}
 	pr_warn("gta8-usb: host: VBUS boost NOT enabled (%d)%s\n", ret,
 		ret == -EPERM ? " - add sgm41542_charger.gta8_otg=1" : "");
+}
+
+/* hub mode with typec_auto: our 5 V is on only while the Type-C block says a hub/device is attached (5). A laptop or
+ * charger (2) switches it off at the next look, 5 times a second. */
+static void gta8_vbus_watch_fn(struct work_struct *w)
+{
+	struct gta8_musb *g = container_of(to_delayed_work(w), struct gta8_musb, vbus_watch);
+	int s = gta8_tc_state();
+
+	/* host by PD contract: the 5 V comes from the hub or from the PD driver, we only start the session */
+	g->pd_seen = gta8_pd_is_host() ? min(g->pd_seen + 1, 3) : 0;
+	if (g->pd_seen == 2)
+		gta8_role_cycle_run("power delivery");
+	if (READ_ONCE(gta8_pd_owns) || (g->pd_seen && !g->vbus_on)) {
+		schedule_delayed_work(&g->vbus_watch, HZ / 5);
+		return;
+	}
+	if (g->vbus_on) {
+		g->watch_hit = 0;
+		g->watch_miss = s == 5 ? 0 : g->watch_miss + 1;
+		if (s == 2 || g->watch_miss >= 2) {
+			int ret = regulator_disable(g->vbus);
+
+			g->vbus_on = false;
+			g->watch_miss = 0;
+			pr_info("gta8-usb: host: hub gone (typec state %d): boost off (%d)\n", s, ret);
+		}
+	} else if (s != 5) {
+		g->watch_hit = 0;
+	} else if (++g->watch_hit >= 2) {
+		g->watch_hit = -10;	/* if it is refused: again in ~2.5 s */
+		schedule_delayed_work(&g->vbus_work, 0);
+	}
+	schedule_delayed_work(&g->vbus_watch, HZ / 5);
 }
 #endif
 
@@ -895,6 +1258,9 @@ static bool gta8_dma_irq(struct musb *musb)
 			else
 #endif
 			gta8_rx_done(musb, n - 15);
+		} else if (n <= 15 && (intr & CH_ST_LLIST)) {
+			writel(intr | CH_CLR_TX, m + SPRD_CH(n) + 0x8);
+			gta8_tx_done(musb, n);
 		} else if (!(intr & (CH_ST_CLEAR | CH_ST_START))) {
 			static int k;
 
@@ -927,6 +1293,10 @@ static irqreturn_t gta8_musb_interrupt(int irq, void *__hci)
 	if (gta8_host && musb->int_rx)
 		gta8_host_rx_filter(musb);
 #endif
+	if (musb->int_tx & gta8_tx_dma_eps) {	/* the DMA irq reports these */
+		musb->int_tx &= ~gta8_tx_dma_eps;
+		ret = IRQ_HANDLED;
+	}
 	if (musb->int_rx & gta8_rx_dma_eps) {
 		static int k;
 
@@ -949,7 +1319,7 @@ static irqreturn_t gta8_musb_interrupt(int irq, void *__hci)
 		}
 	}
 	if (musb->int_usb || musb->int_tx || musb->int_rx)
-		ret = musb_interrupt(musb);
+		ret |= musb_interrupt(musb);
 	if (musb->int_rx && gta8_cnt_rx <= 12)
 		pr_info("gta8-usb: rx irq #%lu after: ep1 rxcsr 0x%04x rxcount %u\n", gta8_cnt_rx,
 			readw(musb->mregs + 0x110 + 0x6), readw(musb->mregs + 0x110 + 0x8));
@@ -971,7 +1341,7 @@ static irqreturn_t gta8_musb_interrupt(int irq, void *__hci)
 
 static int gta8_musb_init(struct musb *musb)
 {
-	musb->xceiv = devm_usb_get_phy(musb->controller->parent, USB_PHY_TYPE_USB2);
+	musb->xceiv = devm_usb_get_phy(musb->controller, USB_PHY_TYPE_USB2);
 	if (IS_ERR(musb->xceiv)) {
 		if (PTR_ERR(musb->xceiv) == -ENXIO || PTR_ERR(musb->xceiv) == -ENODEV)
 			return -EPROBE_DEFER;
@@ -981,9 +1351,12 @@ static int gta8_musb_init(struct musb *musb)
 	dev_info(musb->controller, "gta8-usb: dma intr status before quiet 0x%08x\n",
 		 readl(musb->mregs + SPRD_DMA_INTR_MASK_STATUS));
 	gta8_dma_quiet(musb->mregs);
-	gta8_nodes = dma_alloc_coherent(musb->controller, 16 * 16, &gta8_nodes_dma, GFP_KERNEL);
+	gta8_nodes = dma_alloc_coherent(musb->controller, 32 * 16, &gta8_nodes_dma, GFP_KERNEL);
 	if (!gta8_nodes)
 		dev_warn(musb->controller, "gta8-usb: no memory for dma nodes, rx will not work\n");
+	gta8_tx_bounce = dma_alloc_coherent(musb->controller, 16 * GTA8_TX_BOUNCE, &gta8_tx_bounce_dma, GFP_KERNEL);
+	if (!gta8_tx_bounce)
+		dev_warn(musb->controller, "gta8-usb: no bounce buffer, tx by CPU\n");
 	musb->isr = gta8_musb_interrupt;
 	gta8_dbg_musb = musb;
 	schedule_delayed_work(&gta8_dbg_work, 75 * HZ);
@@ -1091,8 +1464,40 @@ static void gta8_write_fifo(struct musb_hw_ep *hw_ep, u16 len, const u8 *src)
 	__raw_writel(0x0, m + SPRD_DMA_PAUSE);
 }
 
+/* unbind (usb-mode): the controller is stopped and its irqs are masked, but still mapped. Leave nothing behind for
+ * the next bind: our works, the DMA channels and all static state. */
 static int gta8_musb_exit(struct musb *musb)
 {
+	/* musb_remove cancels irq_work before it stops the host; a disconnect after that queues it again */
+	if (musb->is_initialized) {
+		synchronize_irq(musb->nIrq);
+		cancel_delayed_work_sync(&musb->irq_work);
+	}
+	cancel_delayed_work_sync(&gta8_dbg_work);
+	cancel_delayed_work_sync(&gta8_dbg_work2);
+	cancel_delayed_work_sync(&gta8_role_work);
+	gta8_dma_quiet(musb->mregs);
+#if GTA8_HOST
+	if (gta8_host)
+		musb_writeb(musb->mregs, MUSB_OTG_EXT_CSR,
+			    musb_readb(musb->mregs, MUSB_OTG_EXT_CSR) & ~(MUSB_HOST_FORCE_EN | MUSB_TX_CMPL_MODE));
+	memset(gta8_hrx, 0, sizeof(gta8_hrx));
+	gta8_hrx_eps = 0;
+	gta8_role_cycles_done = 0;
+#endif
+	memset(gta8_rx, 0, sizeof(gta8_rx));
+	gta8_rx_dma_eps = 0;
+	memset(gta8_tx, 0, sizeof(gta8_tx));
+	gta8_tx_dma_eps = 0;
+	gta8_role_ticks = 0;
+	memset(gta8_role_last, 0, sizeof(gta8_role_last));
+	gta8_dbg_musb = NULL;
+	if (gta8_nodes)
+		dma_free_coherent(musb->controller, 32 * 16, gta8_nodes, gta8_nodes_dma);
+	gta8_nodes = NULL;
+	if (gta8_tx_bounce)
+		dma_free_coherent(musb->controller, 16 * GTA8_TX_BOUNCE, gta8_tx_bounce, gta8_tx_bounce_dma);
+	gta8_tx_bounce = NULL;
 	return 0;
 }
 
@@ -1101,6 +1506,9 @@ static const struct musb_platform_ops gta8_musb_ops = {
 	.exit		= gta8_musb_exit,
 	.read_fifo	= gta8_read_fifo,
 	.rx_start	= gta8_rx_start,
+	.rx_abort	= gta8_rx_abort,
+	.tx_start	= gta8_tx_start,
+	.tx_abort	= gta8_tx_abort,
 	.write_fifo	= gta8_write_fifo,
 #if GTA8_HOST
 	.enable		= gta8_musb_enable,
@@ -1132,10 +1540,18 @@ static int gta8_musb_probe(struct platform_device *pdev)
 	if (!g->aon || !g->g2 || !g->adi)
 		return -ENOMEM;
 #if GTA8_HOST
-	gta8_host = gta8_mode && !strcmp(gta8_mode, "host");
+	gta8_host = gta8_mode && sysfs_streq(gta8_mode, "host");
+	{
+		static bool nb_on;	/* once: it does nothing until we changed the Type-C mode */
+
+		if (!nb_on)
+			register_reboot_notifier(&gta8_tc_reboot_nb);
+		nb_on = true;
+	}
 	if (gta8_host) {
-		/* vbus-supply = the SGM41542 OTG boost (ml-make-dts.sh USBHOST=1 + CHG=1) */
-		g->vbus = devm_regulator_get_optional(dev, "vbus");
+		/* SGM41542 OTG boost (CHG=1), found by its regulator name. No vbus-supply in the DT on purpose:
+		 * fw_devlink would make even laptop mode wait for the charger chip (review, Dec 22). */
+		g->vbus = devm_regulator_get_optional(dev, "sgm41542-otg-vbus");
 		if (IS_ERR(g->vbus)) {
 			if (PTR_ERR(g->vbus) == -EPROBE_DEFER)
 				return -EPROBE_DEFER;
@@ -1144,9 +1560,8 @@ static int gta8_musb_probe(struct platform_device *pdev)
 			g->vbus = NULL;
 		}
 		INIT_DELAYED_WORK(&g->vbus_work, gta8_vbus_fn);
+		INIT_DELAYED_WORK(&g->vbus_watch, gta8_vbus_watch_fn);
 		gta8_g = g;
-		if (gta8_tc_mode_parse() >= 0)
-			register_reboot_notifier(&gta8_tc_reboot_nb);
 		dev_info(dev, "gta8-usb: HOST mode (gta8_musb.mode=host) role_cycle %u retries %u typec log %d mode '%s'\n",
 			 gta8_role_cycle, gta8_role_retries, gta8_typec, gta8_typec_mode);
 	}
@@ -1155,8 +1570,10 @@ static int gta8_musb_probe(struct platform_device *pdev)
 	gta8_usb_power_on(dev, g);
 
 	g->nop = usb_phy_generic_register();
-	if (IS_ERR(g->nop))
-		return PTR_ERR(g->nop);
+	if (IS_ERR(g->nop)) {
+		ret = PTR_ERR(g->nop);
+		goto err_host;
+	}
 
 	g->musb = platform_device_alloc("musb-hdrc", PLATFORM_DEVID_AUTO);
 	if (!g->musb) {
@@ -1191,12 +1608,19 @@ static int gta8_musb_probe(struct platform_device *pdev)
 	dev_info(dev, "gta8-usb: musb-hdrc child added\n");
 #if GTA8_HOST
 	if (gta8_host && g->vbus)
-		schedule_delayed_work(&g->vbus_work, 3 * HZ);
+		schedule_delayed_work(gta8_tc_auto ? &g->vbus_watch : &g->vbus_work, HZ);
 #endif
 	return 0;
 
 err_nop:
 	usb_phy_generic_unregister(g->nop);
+err_host:
+#if GTA8_HOST
+	if (gta8_host) {
+		gta8_tc_restore();
+		gta8_g = NULL;
+	}
+#endif
 	return ret;
 }
 
@@ -1204,16 +1628,60 @@ static void gta8_musb_remove(struct platform_device *pdev)
 {
 	struct gta8_musb *g = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&gta8_role_work);	/* it uses gta8_g */
 #if GTA8_HOST
 	if (gta8_host) {
+		mutex_lock(&gta8_pd_lock);
+		cancel_delayed_work_sync(&g->vbus_watch);	/* first: it queues vbus_work */
 		cancel_delayed_work_sync(&g->vbus_work);
 		gta8_g = NULL;
+		mutex_unlock(&gta8_pd_lock);
 		if (g->vbus_on)
 			regulator_disable(g->vbus);
+		gta8_tc_restore();
 	}
 #endif
 	platform_device_unregister(g->musb);
 	usb_phy_generic_unregister(g->nop);
+}
+
+/*
+ * Dec 20 (cold-start audit): kexec runs device_shutdown, not remove. Without this the
+ * Unisoc RX DMA and the musb irqs stay live into the next kernel, which may already be
+ * using the memory our DMA nodes point at. Quiet everything the next probe would quiet.
+ */
+static void gta8_musb_shutdown(struct platform_device *pdev)
+{
+	struct musb *m = gta8_dbg_musb;
+	unsigned long flags;
+
+	gta8_shut = true;
+	cancel_delayed_work_sync(&gta8_dbg_work);
+	cancel_delayed_work_sync(&gta8_dbg_work2);
+	cancel_delayed_work_sync(&gta8_role_work);
+#if GTA8_HOST
+	{
+		struct gta8_musb *g = platform_get_drvdata(pdev);
+
+		if (gta8_host && g) {
+			cancel_delayed_work_sync(&g->vbus_watch);
+			cancel_delayed_work_sync(&g->vbus_work);
+		}
+	}
+#endif
+	if (!m)
+		return;
+	/* irq handler holds musb->lock and may run on another CPU until machine_shutdown */
+	spin_lock_irqsave(&m->lock, flags);
+	musb_writeb(m->mregs, MUSB_POWER, musb_readb(m->mregs, MUSB_POWER) & ~MUSB_POWER_SOFTCONN);
+	musb_writeb(m->mregs, MUSB_INTRUSBE, 0);
+	musb_writew(m->mregs, MUSB_INTRTXE, 0);
+	musb_writew(m->mregs, MUSB_INTRRXE, 0);
+	gta8_dma_quiet(m->mregs);
+	spin_unlock_irqrestore(&m->lock, flags);
+	disable_irq(m->nIrq);	/* waits for a handler already running */
+	gta8_dma_quiet(m->mregs);
+	dev_info(&pdev->dev, "gta8-usb: shutdown: softconn off, irqs + dma quiet\n");
 }
 
 static const struct of_device_id gta8_musb_of_match[] = {
@@ -1225,6 +1693,7 @@ MODULE_DEVICE_TABLE(of, gta8_musb_of_match);
 static struct platform_driver gta8_musb_driver = {
 	.probe	= gta8_musb_probe,
 	.remove	= gta8_musb_remove,
+	.shutdown = gta8_musb_shutdown,
 	.driver	= {
 		.name = "gta8-musb",
 		.of_match_table = gta8_musb_of_match,

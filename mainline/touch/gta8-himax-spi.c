@@ -106,6 +106,10 @@ struct gta8_hx {
 	struct spi_device *spi;
 	struct input_dev *input;
 	struct gpio_desc *reset;
+	struct firmware fw;		/* own copy: the file is only in the initramfs */
+	unsigned int excp;		/* exception events in a row */
+	unsigned int recoveries;
+	unsigned long recover_at;	/* jiffies: not before */
 	struct touchscreen_properties prop;
 	struct mutex bus_lock;
 	u8 *tx;
@@ -510,9 +514,35 @@ static int hx_do_fw_upload(struct gta8_hx *ts)
 		dev_err(&ts->spi->dev, "firmware %s: %d\n", fw_name, ret);
 		return ret;
 	}
+	ts->fw.data = devm_kmemdup(&ts->spi->dev, fw->data, fw->size, GFP_KERNEL);
+	if (ts->fw.data)
+		ts->fw.size = fw->size;
 	ret = hx_upload_fw(ts, fw);
 	release_firmware(fw);
 	return ret;
+}
+
+/* Dec 22 2026: sometimes the IC comes up without running firmware (suspect: the panel init resets this
+ * touch+display chip after our upload). It then sends one exception event every 1.25 s and no touches at all.
+ * Runs in the irq thread (irq masked by ONESHOT), so nothing else talks to the IC meanwhile. */
+static void hx_recover(struct gta8_hx *ts)
+{
+	int ret;
+
+	if (ts->excp < 2 || !ts->fw.size || !ts->reset || time_before(jiffies, ts->recover_at))
+		return;
+	if (ts->recoveries >= 20)
+		return;
+	ts->recoveries++;
+	ts->excp = 0;
+	/* let go of fingers that were down when the firmware died */
+	input_mt_sync_frame(ts->input);
+	input_sync(ts->input);
+	ret = hx_upload_fw(ts, &ts->fw);
+	ts->recover_at = jiffies + 5 * HZ;
+	dev_info(&ts->spi->dev, "firmware reloaded after exception events (try %u): %d\n", ts->recoveries, ret);
+	/* release INT, or no new edge comes */
+	hx_bus_read(ts, HX_BUS_EVENT_STACK, ts->event, HX_EVENT_SIZE);
 }
 
 /* ---------------- events ---------------- */
@@ -530,6 +560,7 @@ static bool hx_event_valid(struct gta8_hx *ts, const u8 *b)
 	if (zeros == HX_CSUM_LEN)
 		return false;
 	if (excp + zeros == HX_CSUM_LEN) {
+		ts->excp++;
 		dev_warn_ratelimited(&ts->spi->dev,
 				     "exception event (%02x) - IC firmware reset/ESD?\n", b[0]);
 		return false;
@@ -540,6 +571,9 @@ static bool hx_event_valid(struct gta8_hx *ts, const u8 *b)
 				 ts->bad_csum);
 		return false;
 	}
+	ts->excp = 0;
+	if (time_after(jiffies, ts->recover_at + 60 * HZ))
+		ts->recoveries = 0;
 	/* raw_out_sel nibble: 0xF or 0 (= diag off) for normal coordinate events */
 	i = b[HX_INFO_OFF] >> 4;
 	return i == 0xF || i == 0;
@@ -583,8 +617,10 @@ static irqreturn_t hx_irq_thread(int irq, void *dev_id)
 			       16, 1, b, HX_EVENT_SIZE, false);
 	}
 
-	if (!hx_event_valid(ts, b))
+	if (!hx_event_valid(ts, b)) {
+		hx_recover(ts);
 		return IRQ_HANDLED;
+	}
 
 	/* point count 0xFF = no fingers: report an empty frame (releases all) */
 	hx_report(ts, b);
@@ -610,6 +646,7 @@ static int hx_probe(struct spi_device *spi)
 	ts->spi = spi;
 	mutex_init(&ts->bus_lock);
 	spi_set_drvdata(spi, ts);
+	ts->recover_at = jiffies;
 
 	ts->buf_size = HX_FW_CHUNK + 16;
 	ts->tx = devm_kzalloc(dev, ts->buf_size, GFP_KERNEL);

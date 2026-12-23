@@ -22,17 +22,21 @@
  */
 
 / {
-	gpu_core_fixed: gpu-core-fixed-clk {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <384000000>;
-		clock-output-names = "gta8-gpu-core-fixed";
-	};
-
 	/* must probe before panfrost: driver registers at arch_initcall */
-	gta8-gpu-power {
+	gta8_gpu_power: gta8-gpu-power {
 		compatible = "samsung,gta8-gpu-power";
+		#clock-cells = <0>;
 		status = "okay";
+	};
+};
+
+/* no opp-microvolt: vddgpu stays at 800 mV, enough for every rate here (gta8-gpu.c) */
+/ {
+	gta8_gpu_opp: gpu-opp-table {
+		compatible = "operating-points-v2";
+		opp-384000000 { opp-hz = /bits/ 64 <384000000>; };
+		opp-512000000 { opp-hz = /bits/ 64 <512000000>; };
+		opp-768000000 { opp-hz = /bits/ 64 <768000000>; };
 	};
 };
 
@@ -45,7 +49,9 @@
 			     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
 			     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-names = "job", "mmu", "gpu";	/* lowercase: matched with strcmp */
-		clocks = <&gpu_core_fixed>;
+		clocks = <&gta8_gpu_power>;
+		operating-points-v2 = <&gta8_gpu_opp>;
+		#cooling-cells = <2>;
 		status = "okay";
 	};
 };

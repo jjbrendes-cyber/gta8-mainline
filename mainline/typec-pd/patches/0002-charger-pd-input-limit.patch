@@ -1,0 +1,48 @@
+--- a/charger/ml-add-charger.sh	2026-12-22 05:39:12.326284600 -0600
++++ b/charger/ml-add-charger.sh	2026-12-22 05:39:12.613568200 -0600
+@@ -263,6 +263,45 @@
+ 		devm_register_reboot_notifier(sgm->dev, &gta8_otg_nb);
+ 
+ 	return PTR_ERR_OR_ZERO(sgm->otg_rdev);''')
++# 7. input limit from the PD contract (typec-pd/gta8-pd.ko), only with sgm41542_charger.gta8_ilim=1: writes ONLY
++#    REG00 IINDPM, never above what the chip had at probe. Re-checked every 5 s (plug-in detection and the chip
++#    watchdog can reset it). ma = 0 puts the old value back.
++rep('MODULE_PARM_DESC(gta8_otg,','''static bool gta8_ilim;
++module_param(gta8_ilim, bool, 0644);
++MODULE_PARM_DESC(gta8_ilim, "gta8: let the PD driver lower the input current limit (REG00 only); default off");
++MODULE_PARM_DESC(gta8_otg,''')
++rep('static int sgm4154x_gta8_readback(struct sgm4154x_device *sgm)\n{\n','''static struct sgm4154x_device *gta8_ilim_sgm;
++static int gta8_ilim_ma;
++static void gta8_ilim_fn(struct work_struct *w)
++{
++	int ma = READ_ONCE(gta8_ilim_ma), want = gta8_ilim_sgm->init_data.ilim, now;
++
++	if (ma)
++		want = min(want, max(ma, 100) * 1000 / 100000 * 100000);
++	now = sgm4154x_get_input_curr_lim(gta8_ilim_sgm);
++	if (now >= 0 && now != want)
++		dev_info(gta8_ilim_sgm->dev, "gta8: input limit %d -> %d uA (%d)\\n", now, want,
++			 sgm4154x_set_input_curr_lim(gta8_ilim_sgm, want));
++	if (ma)
++		schedule_delayed_work(to_delayed_work(w), 5 * HZ);
++}
++static DECLARE_DELAYED_WORK(gta8_ilim_work, gta8_ilim_fn);
++
++int gta8_sgm_pd_limit(int ma);
++int gta8_sgm_pd_limit(int ma)
++{
++	if (!gta8_ilim || !gta8_ilim_sgm)
++		return -EPERM;
++	WRITE_ONCE(gta8_ilim_ma, ma);
++	mod_delayed_work(system_wq, &gta8_ilim_work, 0);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(gta8_sgm_pd_limit);
++
++static int sgm4154x_gta8_readback(struct sgm4154x_device *sgm)
++{
++''')
++rep('(nothing written)\\n",\n\t\t sgm->init_data.max_vreg, sgm->init_data.max_ichg, sgm->init_data.ilim,\n\t\t sgm->init_data.vlim, sgm->init_data.iterm);\n','(nothing written)\\n",\n\t\t sgm->init_data.max_vreg, sgm->init_data.max_ichg, sgm->init_data.ilim,\n\t\t sgm->init_data.vlim, sgm->init_data.iterm);\n\tgta8_ilim_sgm = sgm;\n')
+ open(p,'w').write(s)
+ PY
+ grep -c gta8_rw drivers/power/supply/sgm41542_charger.c

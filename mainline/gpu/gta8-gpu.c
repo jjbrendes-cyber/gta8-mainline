@@ -14,10 +14,12 @@
  * Every access to 0x6000_0000/0x6010_0000/0x6011_0000 is gated on the PMU
  * saying GPU_TOP is ON: touching those while the domain is off is an SError.
  */
+#include <linux/clk-provider.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/kexec.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -98,6 +100,7 @@ module_param(dvfs_idx, int, 0444);
 MODULE_PARM_DESC(dvfs_idx, "write GPU_DVFS_INDEX_CFG (vendor idx 4=384M ... 7=768M), -1 = leave");
 
 static void __iomem *adi;
+static u32 gta8_vddgpu_step;	/* SC2730 DCDC_GPU, 3.125 mV steps, as found */
 
 /* Kept mapped after a successful power-on so the restart path can undo it (no ioremap there). */
 static void __iomem *s_pmu, *s_aon, *s_apb, *s_gpu;
@@ -172,6 +175,7 @@ static void gta8_gpu_vdd(void)
 		return;
 	pd = adi_rd(SC2730_POWER_PD_SW);
 	vol = adi_rd(SC2730_DCDC_GPU_VOL);
+	gta8_vddgpu_step = (pd & SC2730_DCDC_GPU_PD) ? DCDC_GPU_750MV : (vol & 0x1ff);
 	if (pd & SC2730_DCDC_GPU_PD) {
 		adi_wr(SC2730_PWR_WR_PROT, SC2730_UNLOCK);
 		adi_wr(SC2730_DCDC_GPU_VOL, DCDC_GPU_750MV);
@@ -307,6 +311,87 @@ out:
 	return ret;
 }
 
+/*
+ * Dec 22: GPU clock for panfrost + devfreq. Core and mem mux move together, like the vendor clk_set_parent (plain mux
+ * write, no gating). All three rates are TWPLL outputs (always running). vddgpu stays at the 800 mV the bootloader sets
+ * (read at boot), the vendor value for 768 MHz and above, so no voltage change is needed. If it is lower, or the
+ * power-on failed: 384 MHz only.
+ */
+static const struct { unsigned long rate; u32 sel; } gpu_rates[] = {
+	{ 384000000, 1 }, { 512000000, 2 }, { 768000000, 4 },
+};
+static unsigned int gta8_gpu_max_mhz = 768;
+module_param_named(max_mhz, gta8_gpu_max_mhz, uint, 0644);
+MODULE_PARM_DESC(max_mhz, "highest GPU clock (384, 512, 768)");
+
+static unsigned long gpu_clk_recalc(struct clk_hw *hw, unsigned long parent)
+{
+	u32 i, sel;
+
+	if (!s_saved)
+		return gpu_rates[0].rate;
+	sel = FIELD_GET(CGM_SEL_MASK, readl(s_apb + GPU_CLK_CORE));
+	for (i = 0; i < ARRAY_SIZE(gpu_rates); i++)
+		if (gpu_rates[i].sel == sel)
+			return gpu_rates[i].rate;
+	return gpu_rates[0].rate;
+}
+
+static int gpu_clk_pick(unsigned long rate)
+{
+	int i, best = 0;
+
+	if (!s_saved || gta8_vddgpu_step < 256)		/* 256 * 3.125 mV = 800 mV */
+		return 0;
+	for (i = 1; i < ARRAY_SIZE(gpu_rates); i++)
+		if (gpu_rates[i].rate <= rate && gpu_rates[i].rate <= gta8_gpu_max_mhz * 1000000UL)
+			best = i;
+	return best;
+}
+
+static int gpu_clk_determine(struct clk_hw *hw, struct clk_rate_request *req)
+{
+	req->rate = gpu_rates[gpu_clk_pick(req->rate)].rate;
+	return 0;
+}
+
+static int gpu_clk_set(struct clk_hw *hw, unsigned long rate, unsigned long parent)
+{
+	u32 sel = gpu_rates[gpu_clk_pick(rate)].sel;
+	int i;
+
+	if (!s_saved)
+		return 0;
+	for (i = 0; i < 2; i++) {
+		void __iomem *r = s_apb + GPU_CLK_CORE + 4 * i;
+
+		writel((readl(r) & ~CGM_SEL_MASK) | FIELD_PREP(CGM_SEL_MASK, sel), r);
+	}
+	readl(s_apb + GPU_CLK_MEM);
+	return 0;
+}
+
+static const struct clk_ops gpu_clk_ops = {
+	.recalc_rate = gpu_clk_recalc,
+	.determine_rate = gpu_clk_determine,
+	.set_rate = gpu_clk_set,
+};
+
+static int gta8_gpu_clk_register(struct device *dev)
+{
+	static const struct clk_init_data init = {
+		.name = "gta8-gpu-core", .ops = &gpu_clk_ops, .flags = CLK_GET_RATE_NOCACHE,
+	};
+	struct clk_hw *hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
+	int ret;
+
+	if (!hw)
+		return -ENOMEM;
+	hw->init = &init;
+	ret = devm_clk_hw_register(dev, hw);
+	return ret ?: devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, hw);
+}
+
 static int gta8_gpu_probe(struct platform_device *pdev)
 {
 	int ret = gta8_gpu_power_on(&pdev->dev);
@@ -314,7 +399,24 @@ static int gta8_gpu_probe(struct platform_device *pdev)
 	/* never fail hard: panfrost is the one that should refuse to bind */
 	if (ret)
 		dev_err(&pdev->dev, "GPU power-on failed: %d\n", ret);
+	ret = gta8_gpu_clk_register(&pdev->dev);
+	if (ret)
+		dev_err(&pdev->dev, "GPU clock not registered: %d\n", ret);
 	return 0;
+}
+
+/*
+ * Dec 20 (cold-start audit): kexec runs device_shutdown but no restart handler, so the
+ * failsafe's gta8_gpu_restore never ran on a mainline->mainline kexec. Kernel 2 would then
+ * save kernel 1's GPU-ON state as "original" and put THAT back at its restart (test-106
+ * symptom). Restore here, but only on kexec: normal restarts keep the proven path
+ * (restore from the failsafe restart handler, after device_shutdown). Stop the GPU user
+ * (sway) before kexec.
+ */
+static void gta8_gpu_shutdown(struct platform_device *pdev)
+{
+	if (kexec_in_progress)
+		gta8_gpu_restore();
 }
 
 static const struct of_device_id gta8_gpu_of_match[] = {
@@ -324,6 +426,7 @@ static const struct of_device_id gta8_gpu_of_match[] = {
 
 static struct platform_driver gta8_gpu_driver = {
 	.probe = gta8_gpu_probe,
+	.shutdown = gta8_gpu_shutdown,
 	.driver = {
 		.name = "gta8-gpu-power",
 		.of_match_table = gta8_gpu_of_match,

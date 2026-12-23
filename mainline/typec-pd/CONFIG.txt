@@ -1,0 +1,12 @@
+Config symbols for gta8-pd (scripts/config lines)
+  -e USB_ROLE_SWITCH -e TYPEC -e TYPEC_TCPM      already in ml-build.sh since Dec 22 (=m also possible, then load
+                                                 roles, typec, tcpm before gta8-pd)
+  -e MODULES -e MODULE_UNLOAD                    for the .ko (already there)
+  already there and needed built in: USB, USB_MUSB_DUAL_ROLE (USBHOST=1), POWER_SUPPLY, REGULATOR, REGMAP_IRQ,
+  MFD_SC27XX_PMIC, SPI_SPRD_ADI, NVMEM_SC27XX_EFUSE, CHARGER_SGM41542 (CHG=1)
+  -e DEBUG_FS                                    tcpm's own log: /sys/kernel/debug/usb/tcpm-*
+The driver has no Kconfig symbol of its own: ml-add-pd.sh writes obj-y or obj-m.
+
+ml-build.sh, if it should be built in (after the other ml-add lines). NOT applied:
+  if [ "$PD" = 1 ]; then tr -d "\r" < $G/typec-pd/ml-add-pd.sh | bash
+  else rm -f ~/code/mainline/drivers/usb/typec/tcpm/gta8-pd.c; sed -i '/gta8-pd/d' ~/code/mainline/drivers/usb/typec/tcpm/Makefile; fi

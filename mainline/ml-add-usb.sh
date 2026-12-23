@@ -18,9 +18,18 @@ def patch(p, a, b):
     open(p, 'w').write(s.replace(a, b, 1))
 # gadget: rx_start hook at the top of rxstate()
 a='\tvoid\t(*write_fifo)(struct musb_hw_ep *hw_ep, u16 len, const u8 *buf);\n'
-patch('drivers/usb/musb/musb_core.h', a, a+'\t/* gta8: glue-driven rx (Unisoc DMA); return 0 if it took the request */\n\tint\t(*rx_start)(struct musb *musb, struct musb_ep *musb_ep, struct musb_request *req);\n')
+patch('drivers/usb/musb/musb_core.h', a, a+'\t/* gta8: glue-driven rx (Unisoc DMA); return 0 if it took the request */\n\tint\t(*rx_start)(struct musb *musb, struct musb_ep *musb_ep, struct musb_request *req);\n'
+      '\t/* gta8: requests of this rx endpoint are being dropped: stop the glue transfer */\n\tvoid\t(*rx_abort)(struct musb *musb, u8 epnum);\n'
+      '\t/* gta8: the same for tx */\n\tint\t(*tx_start)(struct musb *musb, struct musb_ep *musb_ep, struct musb_request *req);\n\tvoid\t(*tx_abort)(struct musb *musb, u8 epnum);\n')
+g='drivers/usb/musb/musb_gadget.c'
+a='\twhile (!list_empty(&ep->req_list)) {\n\t\treq = list_first_entry(&ep->req_list, struct musb_request, list);\n\t\tmusb_g_giveback(ep, &req->request, status);\n'
+patch(g, a, '\tif (!ep->is_in && ep->current_epnum && musb->ops->rx_abort)\n\t\tmusb->ops->rx_abort(musb, ep->current_epnum);\n\tif (ep->is_in && ep->current_epnum && musb->ops->tx_abort)\n\t\tmusb->ops->tx_abort(musb, ep->current_epnum);\n\n'+a)
+a='\t\t/* NOTE: by sticking to easily tested hardware/driver states,\n'
+patch(g, a, '\t\tif (!musb_ep->is_in && musb_ep->current_epnum && musb->ops->rx_abort)\n\t\t\tmusb->ops->rx_abort(musb, musb_ep->current_epnum);\n\t\tif (musb_ep->is_in && musb_ep->current_epnum && musb->ops->tx_abort)\n\t\t\tmusb->ops->tx_abort(musb, musb_ep->current_epnum);\n'+a)
 a='\tfifo_count = musb_ep->packet_sz;\n\n\t/* Check if EP is disabled */\n'
 patch('drivers/usb/musb/musb_gadget.c', a, '\tif (musb->ops->rx_start && epnum && musb_ep->desc &&\n\t    !musb->ops->rx_start(musb, musb_ep, req))\n\t\treturn;\n\n'+a)
+a='\t/* we shouldn\'t get here while DMA is active ... but we do ... */\n\tif (dma_channel_status(musb_ep->dma) == MUSB_DMA_STATUS_BUSY) {\n\t\tmusb_dbg(musb, "dma pending...");\n'
+patch(g, a, '\tif (musb->ops->tx_start && epnum && !musb->ops->tx_start(musb, musb_ep, req))\n\t\treturn;\n\n'+a)
 if os.environ.get('USBHOST') == '1':
     p='drivers/usb/musb/musb_core.h'
     patch(p, 'struct musb_platform_ops {\n', 'struct musb_qh;\n\nstruct musb_platform_ops {\n')

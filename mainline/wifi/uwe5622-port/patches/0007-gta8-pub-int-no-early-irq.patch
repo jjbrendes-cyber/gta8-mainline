@@ -1,0 +1,63 @@
+diff -ruN a/unisocwcn/sleep/sdio_int.c b/unisocwcn/sleep/sdio_int.c
+--- a/unisocwcn/sleep/sdio_int.c	2026-12-20 21:14:46.373143395 -0600
++++ b/unisocwcn/sleep/sdio_int.c	2026-12-20 21:14:47.057128321 -0600
+@@ -70,6 +70,14 @@
+ }
+ EXPORT_SYMBOL(sdio_wait_pub_int_done);
+ 
++/*
++ * gta8 (test 138): after a kexec the CP2 pub-int line can still be high.
++ * It fired at request_irq time, pub_int_isr disabled it and the thread
++ * (chip not on yet) never re-enabled it, so the disable depth leaked and
++ * CP2's real pub-ints (mem_pd, cp version) were never delivered.
++ */
++static atomic_t gta8_pub_int_parked = ATOMIC_INIT(0);
++
+ static int pub_int_handle_thread(void *data)
+ {
+ 	union PUB_INT_STS0_REG pub_int_sts0 = {0};
+@@ -110,6 +118,9 @@
+ 		/* enable interrupt, balance with disable in pub_int_isr */
+ 		if (atomic_read(&(sdio_int.chip_power_on)))
+ 			enable_irq(sdio_int.pub_int_num);
++		else
++			/* gta8 (test 138): chip off - re-enabled at power on */
++			atomic_set(&gta8_pub_int_parked, 1);
+ 	}
+ 
+ 	return 0;
+@@ -174,7 +185,7 @@
+ 
+ 	ret = request_irq(sdio_int.pub_int_num,
+ 			pub_int_isr,
+-			IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND,
++			IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND | IRQF_NO_AUTOEN,
+ 			"pub_int_isr",
+ 			NULL);
+ 	if (ret != 0) {
+@@ -182,8 +193,7 @@
+ 		return ret;
+ 	}
+ 
+-	/* enable interrupt when chip power on */
+-	disable_irq(sdio_int.pub_int_num);
++	/* enable interrupt when chip power on (IRQF_NO_AUTOEN: left off) */
+ 
+ 	return ret;
+ }
+@@ -291,9 +301,13 @@
+ 
+ 	atomic_set(&(sdio_int.chip_power_on), state);
+ 
+-	if (state)
++	if (state) {
++		if (atomic_xchg(&gta8_pub_int_parked, 0)) {
++			pr_info("[slp_mgr] gta8: pub_int was parked by an early irq - re-enabled\n");
++			enable_irq(sdio_int.pub_int_num);
++		}
+ 		enable_irq(sdio_int.pub_int_num);
+-	else {
++	} else {
+ 		disable_irq(sdio_int.pub_int_num);
+ 		reinit_completion(&(sdio_int.pub_int_completion));
+ 	}

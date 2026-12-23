@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * OPTIONAL. The driver works without any of this. With it, the kernel's own thermal zones can slow the CPUs down
+ * and the scheduler knows cpu6-7 are the faster ones. Append AFTER thermal/dt-snippet.dtsi (uses its labels).
+ */
+&CPU0 { #cooling-cells = <2>; capacity-dmips-mhz = <544>; };
+&CPU1 { #cooling-cells = <2>; capacity-dmips-mhz = <544>; };
+&CPU2 { #cooling-cells = <2>; capacity-dmips-mhz = <544>; };
+&CPU3 { #cooling-cells = <2>; capacity-dmips-mhz = <544>; };
+&CPU4 { #cooling-cells = <2>; capacity-dmips-mhz = <544>; };
+&CPU5 { #cooling-cells = <2>; capacity-dmips-mhz = <544>; };
+&CPU6 { #cooling-cells = <2>; capacity-dmips-mhz = <1024>; };
+&CPU7 { #cooling-cells = <2>; capacity-dmips-mhz = <1024>; };
+
+/* voltage bins, for reference: the driver reads the same bytes directly */
+&gta8_efuse {
+	cpu0_dvfs_bin: dvfs-bin@17 { reg = <0x17 0x1>; bits = <0 3>; };
+	cpu1_dvfs_bin: dvfs-bin@1b { reg = <0x1b 0x1>; bits = <0 3>; };
+	dsu_dvfs_bin: dvfs-bin@13 { reg = <0x13 0x1>; bits = <0 3>; };
+};
+
+&{/thermal-zones/big0-thermal} {
+	cooling-maps { cpu-map { trip = <&big0_hot>; cooling-device = <&CPU6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; }; };
+};
+&{/thermal-zones/big1-thermal} {
+	cooling-maps { cpu-map { trip = <&big1_hot>; cooling-device = <&CPU6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; }; };
+};
+&{/thermal-zones/big2-thermal} {
+	cooling-maps { cpu-map { trip = <&big2_hot>; cooling-device = <&CPU6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; }; };
+};
+&{/thermal-zones/lit0-thermal} {
+	cooling-maps { cpu-map { trip = <&lit0_hot>; cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; }; };
+};
+&{/thermal-zones/lit1-thermal} {
+	cooling-maps { cpu-map { trip = <&lit1_hot>; cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; }; };
+};
+&{/thermal-zones/lit2-thermal} {
+	cooling-maps { cpu-map { trip = <&lit2_hot>; cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; }; };
+};
+&{/thermal-zones/lit3-thermal} {
+	cooling-maps { cpu-map { trip = <&lit3_hot>; cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; }; };
+};
+&{/thermal-zones/lit4-thermal} {
+	cooling-maps { cpu-map { trip = <&lit4_hot>; cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; }; };
+};
+&{/thermal-zones/lit5-thermal} {
+	cooling-maps { cpu-map { trip = <&lit5_hot>; cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; }; };
+};
+&{/thermal-zones/cputop-thermal} {
+	cooling-maps { cpu-map { trip = <&cputop_hot>; cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>, <&CPU6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>; }; };
+};

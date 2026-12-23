@@ -1,0 +1,6 @@
+#!/bin/sh
+# run a command in the Alpine base from Debian: base wifi | base dmesg | base (= root shell)
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/root
+[ $# = 0 ] && exec chroot /proc/1/root /bin/sh -l
+exec chroot /proc/1/root "$@"

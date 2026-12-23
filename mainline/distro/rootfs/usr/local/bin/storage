@@ -1,0 +1,6 @@
+#!/bin/sh
+# storage        = are my files being saved?
+[ "$(id -u)" = 0 ] || exec doas "$0" "$@"
+F=/media/userdata/user-data/phablet/gta8-data.img
+if [ -f /run/persist ]; then echo "Saving files: ON"; df -h /media/alpine-rw | tail -n 1 | awk '{print "Used "$3" of "$2", free "$4}'
+else echo "Saving files: OFF for this start ($(cat /run/persist.off 2>/dev/null || echo 'not enabled'))"; fi

@@ -92,6 +92,22 @@ MODULE_PARM_DESC(gta8_otg, "gta8: allow ONLY the OTG boost writes (REG05 WDT off
 rep('static const u32 sgm4154x_chg_otg_cur_ua[] = {\n','''/* gta8: gated OTG boost (see ml-add-charger.sh step 6) */
 static struct sgm4154x_device *gta8_sgm;
 static bool gta8_otg_on;
+static bool gta8_otg_stopped;	/* restart/power off has begun: no new boost */
+static bool gta8_wdt_was_off;	/* we switched the chip watchdog on for the boost */
+
+/* Boost off. Feeding ends even if the write fails: the chip then drops the boost itself within 40 s. The chip
+ * watchdog goes back to how we found it only once the boost is really off (else the charge settings reset). */
+static int gta8_otg_off(struct sgm4154x_device *sgm)
+{
+	int ret = regmap_update_bits(sgm->regmap, SGM4154X_CHRG_CTRL_1, SGM4154X_OTG_EN, 0);
+
+	gta8_otg_on = false;
+	/* on a restart the chip watchdog stays on: it is the 40 s safety net if this write did not take (test 105) */
+	if (!ret && gta8_wdt_was_off && !gta8_otg_stopped &&
+	    !regmap_update_bits(sgm->regmap, SGM4154X_CHRG_CTRL_5, SGM4154X_WDT_TIMER_MASK, 0))
+		gta8_wdt_was_off = false;
+	return ret;
+}
 
 static void gta8_otg_check_fn(struct work_struct *w)
 {
@@ -114,8 +130,7 @@ static void gta8_otg_check_fn(struct work_struct *w)
 	 * reports a boost fault (overload / VBUS OVP, REG09 bit 6), switch OTG_CONFIG off at once. */
 	if (gta8_otg_on) {
 		if ((r[8] & SGM4154X_VBUS_STAT_MASK) != SGM4154X_OTG_MODE || (r[9] & 0x40)) {
-			regmap_update_bits(gta8_sgm->regmap, SGM4154X_CHRG_CTRL_1, SGM4154X_OTG_EN, 0);
-			gta8_otg_on = false;
+			gta8_otg_off(gta8_sgm);
 			dev_warn(gta8_sgm->dev, "gta8 GUARD: boost switched OFF (REG08 %02x REG09 %02x) - outside power or fault\\n",
 				 r[8], r[9]);
 			return;
@@ -138,6 +153,8 @@ static int sgm4154x_gta8_otg_enable(struct regulator_dev *rdev)
 		dev_warn(sgm->dev, "gta8: OTG boost refused (read-only; bootarg sgm41542_charger.gta8_otg=1 allows it)\\n");
 		return -EPERM;
 	}
+	if (gta8_otg_stopped)
+		return -ESHUTDOWN;
 	ret = regmap_read(sgm->regmap, SGM4154X_CHRG_CTRL_A, &r0a);
 	ret = ret ?: regmap_read(sgm->regmap, SGM4154X_CHRG_CTRL_5, &r05);
 	ret = ret ?: regmap_read(sgm->regmap, SGM4154X_CHRG_CTRL_1, &r01);
@@ -150,12 +167,19 @@ static int sgm4154x_gta8_otg_enable(struct regulator_dev *rdev)
 		ret = regmap_update_bits(sgm->regmap, SGM4154X_CHRG_CTRL_5, SGM4154X_WDT_TIMER_MASK, 0x10);
 		if (ret)
 			return ret;
+		gta8_wdt_was_off = true;
 	}
 	ret = regmap_update_bits(sgm->regmap, SGM4154X_CHRG_CTRL_1, SGM4154X_WDT_RST | SGM4154X_OTG_EN,
 				 SGM4154X_WDT_RST | SGM4154X_OTG_EN);
-	if (ret)
+	if (ret) {
+		gta8_otg_off(sgm);
 		return ret;
+	}
 	gta8_otg_on = true;
+	if (gta8_otg_stopped) {		/* a restart began while we were switching on */
+		gta8_otg_off(sgm);
+		return -ESHUTDOWN;
+	}
 	dev_info(sgm->dev, "gta8: OTG boost ON: REG05 %02x%s, REG01 %02x -> OTG_CONFIG=1, chip watchdog fed every 1 s\\n",
 		 r05, (r05 & SGM4154X_WDT_TIMER_MASK) ? " (chip watchdog on)" : " -> chip watchdog 40 s", r01);
 	schedule_delayed_work(&gta8_otg_check, msecs_to_jiffies(600));
@@ -171,9 +195,9 @@ static int sgm4154x_gta8_otg_disable(struct regulator_dev *rdev)
 		return regulator_disable_regmap(rdev);
 	if (!gta8_otg)
 		return -EPERM;
-	ret = regmap_update_bits(sgm->regmap, SGM4154X_CHRG_CTRL_1, SGM4154X_OTG_EN, 0);
-	if (!ret)
-		gta8_otg_on = false;
+	gta8_otg_on = false;
+	cancel_delayed_work_sync(&gta8_otg_check);
+	ret = gta8_otg_off(sgm);
 	dev_info(sgm->dev, "gta8: OTG boost OFF (%d)\\n", ret);
 	return ret;
 }
@@ -191,9 +215,9 @@ static int sgm4154x_gta8_set_current_limit(struct regulator_dev *rdev, int min_u
 /* boost off before a restart, so the bootloader/normal kernel never start with our 5 V on the port */
 static int gta8_otg_reboot(struct notifier_block *nb, unsigned long action, void *data)
 {
+	gta8_otg_stopped = true;
 	if (gta8_otg_on && gta8_sgm) {
-		regmap_update_bits(gta8_sgm->regmap, SGM4154X_CHRG_CTRL_1, SGM4154X_OTG_EN, 0);
-		gta8_otg_on = false;
+		gta8_otg_off(gta8_sgm);
 		pr_info("gta8: OTG boost off for restart\\n");
 	}
 	return NOTIFY_DONE;
@@ -203,10 +227,11 @@ static struct notifier_block gta8_otg_nb = { .notifier_call = gta8_otg_reboot };
 /* echo 1 > /sys/module/sgm41542_charger/parameters/gta8_otg_stop : boost off now (mlinit does this before restarting) */
 static int gta8_otg_stop_set(const char *val, const struct kernel_param *kp)
 {
+	gta8_otg_stopped = true;
 	if (gta8_otg_on && gta8_sgm) {
-		cancel_delayed_work_sync(&gta8_otg_check);
-		regmap_update_bits(gta8_sgm->regmap, SGM4154X_CHRG_CTRL_1, SGM4154X_OTG_EN, 0);
 		gta8_otg_on = false;
+		cancel_delayed_work_sync(&gta8_otg_check);
+		gta8_otg_off(gta8_sgm);
 		pr_info("gta8: OTG boost off (stop request before restart)\\n");
 	} else {
 		pr_info("gta8: stop request: boost already off\\n");

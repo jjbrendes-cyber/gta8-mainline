@@ -1,0 +1,17 @@
+#!/bin/sh
+# cpu-speed          = show            cpu-speed off    = the fixed start speeds (after a restart)
+# cpu-speed small    = 6 small cores save power     normal = all cores, not faster than before     full = up to 2 GHz
+[ "$(id -u)" = 0 ] || exec doas "$0" "$@"
+C=/etc/gta8-cpu
+case "$1" in
+  off) rm -f $C $C.off; sync; echo "Off from the next restart on." ;;
+  small|normal|full)
+    [ -f /lib/gta8/gta8-cpufreq.ko ] || { echo "This image has no speed driver."; exit 1; }
+    if [ -d /sys/module/gta8_cpufreq ]; then echo "$1" > $C; echo "$1" > $C.running; sync; echo "Saved: $1. Restart to use it."; exit 0; fi
+    rm -f $C.off $C.running; echo "$1" > $C; sync; /etc/distro/cpu-speed.sh now
+    [ -d /sys/module/gta8_cpufreq ] && echo "On: $1" || echo "It did not start and is off again. Restart the tablet. See: dmesg | grep cpu" ;;
+  *) echo "Setting: $(cat $C 2>/dev/null || echo off)"; [ -f $C.off ] && echo "Switched off by itself: it did not start, or the last run did not end cleanly."
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do [ -e $p ] && echo "cores $(cat $p/related_cpus): $(($(cat $p/scaling_cur_freq)/1000)) MHz, up to $(($(cat $p/scaling_max_freq)/1000))"; done
+    m=0; for t in /sys/class/thermal/thermal_zone*/temp; do read -r v < $t 2>/dev/null && [ "$v" -gt $m ] && m=$v; done; echo "Hottest: $((m/1000)) C"
+    echo "Use: cpu-speed off | small | normal | full" ;;
+esac

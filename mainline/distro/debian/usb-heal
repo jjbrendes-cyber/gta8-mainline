@@ -1,0 +1,18 @@
+#!/bin/sh
+# usb-heal: the USB network to a computer sometimes stalls silently (packet stuck in the TX FIFO, link still "configured").
+# If a peer that answered before stops answering for ~12 s, reconnect the USB gadget (same as a replug). Log: /home/jake/usb-heal.txt
+L=/home/jake/usb-heal.txt; ok=0; bad=0
+log() { echo "$(date '+%F %T') up $(cut -d. -f1 /proc/uptime) $*" >> $L; }
+while :; do
+	sleep 4
+	U=$(ls -d /sys/class/udc/* 2>/dev/null | head -1)
+	[ -n "$U" ] && [ "$(cat $U/state 2>/dev/null)" = configured ] || { ok=0; bad=0; continue; }
+	P=$(ip neigh show dev usb0 2>/dev/null | awk '/^10\.15\.19\./{print $1; exit}')
+	[ -n "$P" ] || continue
+	if ping -c1 -W2 -I usb0 $P >/dev/null 2>&1; then ok=1; bad=0; continue; fi
+	[ $ok = 1 ] || continue
+	bad=$((bad+1)); [ $bad -ge 3 ] || continue
+	log "stall: $P silent, tx $(cat /sys/class/net/usb0/statistics/tx_packets) rx $(cat /sys/class/net/usb0/statistics/rx_packets) -> reconnect"
+	echo disconnect > $U/soft_connect 2>>$L; sleep 2; echo connect > $U/soft_connect 2>>$L
+	ok=0; bad=0; sleep 6
+done

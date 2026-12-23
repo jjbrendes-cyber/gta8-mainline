@@ -1,0 +1,14 @@
+#!/bin/bash
+# inside the Claude window: get online first (Jake types the Wi-Fi password himself), then start Claude Code
+export PATH="$HOME/.local/bin:$PATH"; cd
+online() { curl -s -m 6 -o /dev/null https://api.anthropic.com; }
+while ! online; do
+  echo; echo "Claude needs the internet, and the tablet is not online yet."
+  echo "A saved network connects by itself, and Claude then starts here."
+  echo "Or press Enter to choose a Wi-Fi network."
+  while :; do
+    if read -r -t 4 _; then online || { base wifi; echo "Checking the connection..."; sleep 12; }; break; fi
+    online && break
+  done
+done
+exec claude

@@ -12,6 +12,13 @@ A=$(pick); [ -n "$A" ] || { echo "TABLET UNREACHABLE"; exit 1; }
 # Dec 18: never upload the big Image over Tailscale (stalls the tablet; test 109 first try) - stop instead
 case $A in 100.64.*) [ -z "$ALLOW_TS_UPLOAD" ] && { echo "ONLY TAILSCALE REACHABLE - not uploading over Wi-Fi (set ALLOW_TS_UPLOAD=1 to force)"; exit 1; };; esac
 case $A in *:*) SA="[$A]";; *) SA=$A;; esac
+# Dec 20 (after test 132 jumped from a live Win95 shell): the tablet must match the clean-test baseline before any jump.
+# PREFLIGHT=skip overrides (only with Jake's OK). Check: ~/kexec-work/preflight-baseline.sh (scripts\tab\preflight-baseline.sh).
+if [ "$PREFLIGHT" != skip ]; then
+  PF=$(timeout 60 ssh $O phablet@$A "bash ~/kexec-work/preflight-baseline.sh" 2>&1); echo "$PF" | grep -E '^(FAIL|warn)'
+  echo "$PF" | tail -1 | grep -q 'PREFLIGHT PASS' || { echo "PREFLIGHT FAILED - not jumping (fix the tablet state, or PREFLIGHT=skip with Jake's OK)"; exit 1; }
+  echo "preflight: PASS"
+fi
 if [ -n "$ML" ]; then  # ML=1: mainline test - ships push/Image-ml + ums512-gta8-test.dtb, no UT initrd, PMIC wdt kept on
   cp $PUSH/Image-ml $PUSH/Image-test$N; cp $PUSH/ums512-gta8-test.dtb $PUSH/dtb-test$N.dtb
   scp -q $O $PUSH/dtb-test$N.dtb phablet@$SA:kexec-work/ || exit 1

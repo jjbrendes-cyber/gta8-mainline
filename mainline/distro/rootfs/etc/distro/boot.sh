@@ -1,6 +1,6 @@
 #!/bin/sh
 # Alpine on the Tab A8 mainline kernel: runs once at boot (inittab sysinit).
-# Root is overlayfs (squashfs from userdata + tmpfs upper): everything written here is RAM-only.
+# Root is overlayfs (squashfs from userdata + tmpfs upper): everything written here is RAM-only, or saved when /run/persist exists (gta8.persist=1).
 mountpoint -q /run || mount -t tmpfs -o mode=755,nosuid,nodev tmpfs /run
 . /etc/distro/common.sh
 log "boot.sh start, kernel $(uname -r), wm=$WM user=$DUSER rotate=$ROTATE scale=$SCALE hold=$HOLD"
@@ -15,6 +15,8 @@ mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config 2>
 mkdir -p /run/user /var/log /var/run /var/empty
 hostname gta8-alpine
 ifconfig lo 127.0.0.1 up
+[ -s /etc/clock ] && [ "$(date +%s)" -lt "$(cat /etc/clock)" ] && date -s "@$(cat /etc/clock)" >/dev/null   # no RTC driver yet: last known time
+if [ -f /run/persist ]; then log "saving files: ON ($(cat /run/persist))"; else log "saving files: OFF $(cat /run/persist.off 2>/dev/null)"; fi
 log "mounts: $(grep -E ' (/|/media/[a-z-]+) ' /proc/mounts | cut -d' ' -f1-3 | tr '\n' ';')"
 
 # --- USB network: same gadget, MACs and addresses as mlinit/init.sh (RNDIS 10.15.19.82, DHCP .100-.110)
@@ -56,7 +58,7 @@ option lease 600
 EOF
   touch /var/lib/udhcpd.leases /var/udhcpd.leases 2>/dev/null
   (busybox-extras udhcpd /etc/udhcpd.conf || udhcpd /etc/udhcpd.conf) && log "udhcpd started"
-  if [ "$TELNET" = 1 ]; then
+  if [ "$TELNET" = 1 ] && [ ! -f /run/persist ]; then   # with saved files: ssh (key) only
     # fallback shell, same as the initramfs: no password, bound to the USB link only, RAM-only system
     (busybox-extras telnetd -l /bin/sh -b 10.15.19.82 || telnetd -l /bin/sh -b 10.15.19.82) && log "telnetd on 10.15.19.82:23 (fallback)"
   fi
@@ -70,7 +72,8 @@ fi
 # --- ssh: dropbear, public-key only (-s), host keys made at first connection (-R; RAM-only, new every boot)
 mkdir -p /etc/dropbear
 if dropbear -R -s -p 22 -P /run/dropbear.pid; then log "dropbear on :22 (key only; keys for root,jake: $(cat /root/.ssh/authorized_keys 2>/dev/null | wc -l))"
-else log "dropbear FAILED"; fi
+else log "dropbear FAILED"
+  [ -f /run/persist ] && busybox-extras telnetd -l /bin/sh -b 10.15.19.82 && log "telnetd on usb instead (ssh is down)"; fi
 
 # --- devices: eudev gives libinput the udev properties (ID_INPUT_TOUCHSCREEN, seat) it needs
 if command -v udevd >/dev/null || [ -x /sbin/udevd ]; then
@@ -93,6 +96,14 @@ seatd -g seat > /run/seatd.log 2>&1 &
   if [ -e /sys/class/net/wlan0 ]; then
     ip link set wlan0 up && log "wlan0 up"; sleep 3
     for t in 1 2 3; do n=$(iw dev wlan0 scan 2>/tmp/scan.err | grep -c '^BSS '); log "wifi scan $t: $n networks $(head -c 120 /tmp/scan.err)"; [ "$n" -gt 0 ] && break; sleep 5; done
+    touch /run/wifi-scan.done   # Bluetooth start waits for the scan only
+    # saved network (written by the "wifi" command after Jake typed the password): reconnect by itself
+    if [ -s /etc/wifi.conf ]; then
+      ip link set wlan0 down; ip link set wlan0 address 02:a8:00:00:00:01 2>/dev/null; ip link set wlan0 up
+      wpa_supplicant -B -i wlan0 -c /etc/wifi.conf >/dev/null 2>&1 && log "wifi: saved network, connecting"
+      udhcpc -i wlan0 -b -t 10 -T 3 -A 20 -p /run/udhcpc.wlan0.pid >/dev/null 2>&1
+      for i in $(seq 1 30); do ip -4 addr show wlan0 | grep -q inet && { log "wifi: address OK"; timeout 30 busybox ntpd -n -q -p pool.ntp.org >/dev/null 2>&1 && log "clock set from the network"; break; }; sleep 2; done
+    fi
   fi; touch /run/wifi-scan.done ) &
 # Bluetooth (BT=1 kernel): btvhci -> hci0, dbus + bluetoothd, timed scan; logs "gta8-distro-bt:" (bootarg gta8.bt=0 = off)
 [ -x /etc/distro/bt.sh ] && { /etc/distro/bt.sh > /run/bt-sh.log 2>&1 & log "bt.sh started"; }
@@ -115,12 +126,24 @@ case "$HOLD" in ""|*[!0-9]*) log "bad gta8.hold=$HOLD - using 540"; HOLD=540 ;; 
   while [ "$HOLD" -le 0 ] 2>/dev/null || [ $t -lt $HOLD ]; do
     [ -w $BEAT ] && echo 1 > $BEAT
     sleep 20; t=$((t+20)); n=$((n+1))
+    [ $t -ge 120 ] && [ -f /media/alpine-rw/.boot-tries ] && ls /run/user/*/wayland-* >/dev/null 2>&1 && rm -f /media/alpine-rw/.boot-tries && sync && log "start OK (2 min, desktop up): counter cleared"
+    [ $((n % 90)) = 0 ] && [ -f /run/persist ] && [ "$(date +%Y)" -ge 2026 ] && date +%s > /etc/clock
     [ $((n % 3)) = 0 ] && log "alive ${t}s; usb0 $(cat /sys/class/net/usb0/operstate 2>/dev/null); load $(cut -d' ' -f1-3 /proc/loadavg); mem free $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB"
   done
   echo 1 > /proc/sys/kernel/sysrq; log "hold ${HOLD}s reached: restarting"
+  [ -f /run/persist ] && timeout 10 sync
   echo w > /proc/sysrq-trigger; log "blocked tasks dumped (sysrq w)"
   [ -w $BEAT ] && echo stop > $BEAT; log "failsafe stop sent"
   ( sleep 15; echo b > /proc/sysrq-trigger ) &
   log "reboot -nf"; reboot -nf
   log "reboot -nf returned - waiting for the sysrq b fallback" ) &
+[ -x /etc/distro/heat-guard.sh ] && { setsid /etc/distro/heat-guard.sh </dev/null >/dev/null 2>&1 & }
+[ -x /usr/local/bin/gta8-idle ] && { setsid sh -c 'while :; do /usr/local/bin/gta8-idle; sleep 5; done' </dev/null >/dev/null 2>&1 & }   # dark screen after 5 min (screen-off)
+[ -x /etc/distro/cpu-speed.sh ] && { setsid /etc/distro/cpu-speed.sh </dev/null >/dev/null 2>&1 & }
+# compressed memory (zram, Dec 22): 1.5 GB swap in RAM, before the desktop needs it
+if [ -e /sys/block/zram0/disksize ] && ! grep -q zram0 /proc/swaps; then
+  echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null
+  echo 1536M > /sys/block/zram0/disksize && mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 && echo 100 > /proc/sys/vm/swappiness && log "zram: on" || log "zram: FAILED"
+fi
+[ -x /etc/distro/usb-auto.sh ] && { setsid /etc/distro/usb-auto.sh </dev/null >/dev/null 2>&1 & }
 log "boot.sh done"

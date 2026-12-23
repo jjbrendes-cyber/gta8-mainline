@@ -1,18 +1,26 @@
 # Galaxy Tab A8 (SM-X200) on mainline Linux
 
-![Alpine Linux with a sway touch desktop running on the Tab A8, mainline kernel](docs/alpine-on-mainline.jpg)
+![Debian 13 with the Chicago95 desktop and Claude Code, running on the Tab A8](docs/debian-chicago95-claude.png)
 
 The Samsung Galaxy Tab A8 (Wi-Fi model, SM-X200, Unisoc T618 / UMS512) was only ever meant to run Android.
-This project gets it running **mainline Linux 7.3.9 with its own drivers**, and on Dec 17, 2026 it booted
-**Alpine Linux with a sway touch desktop**: on-screen keyboard, terminal, and a status bar fed by our own
-battery and USB drivers. The same evening the desktop was rendering on the Mali GPU through panfrost and the
-tablet was on home Wi-Fi with its own Wi-Fi driver. On Dec 18 our own display driver took over the screen and
-touch started working in every rotation. On Dec 19 mainline ran for 30 minutes and restarted the tablet cleanly
-back to stock with nobody touching it.
+This project gets it running **mainline Linux 7.3.9 with its own drivers**. It now **starts by itself from
+power-on** and opens a **Debian 13 desktop** (Xfce with the Windows 95 style Chicago95 theme), with touch, Wi-Fi,
+GPU graphics, Firefox and Claude Code.
 
-**Work in progress, roughly 80% of the way to a daily-usable tablet** (updated Dec 19, 2026).
+**Work in progress and experimental** (updated Dec 23, 2026).
+
+| Date | Milestone |
+|---|---|
+| Dec 17 | First Alpine + sway desktop on mainline, started with kexec from Ubuntu Touch; GPU and Wi-Fi the same evening |
+| Dec 18-19 | Own display driver, touch in every rotation, clean restarts |
+| Dec 22 | Mainline flashed to the boot partition: power-on straight into it. Files are saved. USB hub, keyboard and mouse work. One run of almost 9 hours, mostly idle, with no errors |
+| Dec 23 | Debian 13 desktop that starts by itself, with Claude Code on it |
 
 The home network this was all built and tested on is written up in my [homelab repo](https://github.com/jjbrendes-cyber/homelab).
+
+![Alpine Linux with a sway touch desktop running on the Tab A8, mainline kernel](docs/alpine-on-mainline.jpg)
+
+*The first desktop, Dec 17: Alpine Linux with sway.*
 
 ![The mainline kernel's boot log printed on the panel over the display driver's color-bar test pattern](docs/boot-console.jpg)
 
@@ -22,28 +30,35 @@ The home network this was all built and tested on is written up in my [homelab r
 
 | Part | State |
 |---|---|
-| Getting into mainline (kexec "jump" from the Ubuntu Touch kernel) | works |
-| USB (gadget mode: network + shell over the cable) | works |
-| eMMC storage | works, kept **read-only on purpose** while testing; a guarded write test on one spare partition passes |
-| Battery / fuel gauge | works (reads `current_avg`; `current_now` reports bogus values on this PMIC) |
-| Charger (SGM41542) | status reads work; charging is done by the chip itself |
-| Buttons (power, volume) | work |
-| Display (MIPI DSI panel) | works: our DRM driver (DPU/DSI) drives the desktop |
-| Touch (Himax HX83102E over SPI) | works in portrait and landscape |
-| GPU (Mali-G52, panfrost + Mesa) | works: OpenGL ES 3.1, and sway renders the desktop on it |
-| Wi-Fi (Unisoc Marlin3, port of Armbian's uwe5622 driver) | works: scans, joins a WPA network on 5 GHz, gets an address, internet. A `wifi` command in Alpine sets it up (password kept in RAM only) |
-| Restart from mainline back to stock | works: proven 4 times, plus a 30-minute run that restarted cleanly on its own |
-| USB host (hub + keyboard) | in progress: a hub and keyboard came up once (test 90); USB-C role switching is being added (`typec/`, `charger/`) |
-| Bluetooth (same chip as Wi-Fi) | in progress: scan test and driver patch written (`bt/`), not yet passing on the tablet |
-| Sound (AW88266 speaker amp over I2S) | in progress (`sound/`) |
-| Sensors (accelerometer, light, via the sensor hub) | started (`sensors/`) |
-| Alpine Linux + sway desktop | runs entirely from RAM, GPU-rendered, online over Wi-Fi |
-| Booting mainline straight from power-on (no kexec) | not yet: planned in `autoboot/` |
+| Booting mainline straight from power-on | works: flashed to `boot`, no kexec needed |
+| Restart and power off | work |
+| Saving files | works: one 8 GB file on the data partition; everything else on the eMMC stays read-only |
+| Debian 13 + Xfce + Chicago95 | works: a chroot on top of the small Alpine base, starts by itself |
+| Display, touch (Himax HX83102E) | work; the screen turns off after 5 minutes and a tap wakes it |
+| GPU (Mali-G52, panfrost) | works at 384 / 512 / 768 MHz |
+| Wi-Fi (Unisoc Marlin3, port of Armbian's uwe5622 driver) | works, reconnects by itself after a start |
+| USB network + shell over the cable | works, but heavy two-way traffic can stall the controller. A script reconnects it. The real fix (sending by DMA) is in `ml-usb/`, **built but not run on the tablet yet** |
+| USB hub, keyboard, mouse | work; switching between computer and hub is automatic |
+| Battery, charging | work; `current_now` can overflow around zero |
+| Temperature sensors and limits | work (12 sensors) |
+| Bluetooth audio | headphones worked in a test on Dec 19; not tried again on the Debian desktop |
+| Speaker sound | in progress: included in the newest build, not run on the tablet yet |
+| CPU speed control | in progress: the six small cores passed a 4-minute full load, the two big cores do not work yet. Off by default |
+| Charging through a USB-C hub (USB-PD) | in progress (`typec-pd/`), not working yet |
+| Sleep, auto-rotate, headphone jack, microphones | not yet |
+| Cameras | not started |
 
 ## How it works
 
-- **Starting point.** The tablet runs Ubuntu Touch (UBports, on Halium) with a rebuilt Samsung 4.14 kernel that
-  has `CONFIG_KEXEC=y`. That kernel was flashed once; nothing else gets flashed during testing.
+- **Layers.** The kernel holds the drivers. A small Alpine system starts first and looks after Wi-Fi, touch, the
+  screen, power and the safety timer. Debian runs in a chroot on top of it and is what you actually use.
+- **Boot image.** Samsung's bootloader insists on its own device tree table and loads the kernel at an address
+  mainline can't use. `make-flash-boot2.py` and `lk-stub.S` keep the stock table, move the kernel to a 2 MiB
+  boundary and hand it our device tree.
+- **Safety timer.** The bootloader leaves the PMIC watchdog running, and nothing else feeds it. `ml-add-pmwdt.sh`
+  does, so the tablet stays up, and still resets by itself if the kernel hangs.
+- **Where it started.** Ubuntu Touch (UBports, on Halium) with a rebuilt Samsung 4.14 kernel that has
+  `CONFIG_KEXEC=y`. Every driver was first tested from there without flashing. The next points describe that setup.
 - **Jump tests.** Each mainline build is compiled in WSL, copied to the tablet over the USB cable (or Tailscale),
   and started with kexec. It's fast to iterate on, and if a test goes wrong the tablet just comes back to Ubuntu Touch.
 - **Failsafe.** Mainline arms the SoC's watchdog early in boot, so a hung test resets the tablet back into
@@ -58,8 +73,8 @@ The home network this was all built and tested on is written up in my [homelab r
 - **Is the screen actually lit?** `mainline/lightmeter.sh` toggles the backlight and averages the battery
   fuel-gauge current: about +1 mA dark vs. about -270 mA at full backlight. A clean, repeatable step means the
   panel is really on, without anyone looking at it.
-- **Storage stays safe.** Every block device is set read-only before anything mounts; Alpine runs from a
-  squashfs image with all writes going to RAM.
+- **Storage stays safe.** Every block device is set read-only before anything mounts. The exception is one file on
+  the data partition that holds everything you save.
 
 ## Layout
 
@@ -74,8 +89,13 @@ The home network this was all built and tested on is written up in my [homelab r
   - `charger/`, `typec/`: SGM41542 charger, USB host mode and the USB-C role notes (work in progress)
   - `sound/`: AW88266 speaker amp and I2S (work in progress)
   - `sensors/`: sensor hub driver for the accelerometer and light sensor (work in progress)
-  - `autoboot/`: plan for booting mainline straight from power-on
+  - `typec-pd/`: USB-C power delivery driver (work in progress)
+  - `cpufreq/`, `thermal/`: CPU speed control (work in progress) and temperature sensors
+  - `make-flash-boot2.py`, `lk-stub.S`: build the flashable boot image
+  - `autoboot/`: an earlier plan for starting mainline through kexec, no longer needed
   - `distro/`: builds the Alpine image (sway, wvkbd on-screen keyboard, foot terminal)
+    - `distro/debian/`: builds the Debian 13 + Xfce + Chicago95 desktop and adds Claude Code
+    - `distro/persist/`: the file that keeps your changes
   - `mlinit/`: the initramfs `init`
   - `fix-*.sh`: fixes for hardware state the vendor kernel leaves behind across kexec (clocks, power domains, PMIC watchdog, Wi-Fi reset)
   - `regdump/`, `rdump/`, `pmicdump/`, `wdtdump/`, `regpoke/`, `mlogdump/`: small debug modules
@@ -95,7 +115,14 @@ The home network this was all built and tested on is written up in my [homelab r
 
 - Experimental. Unlocking the bootloader wipes the tablet.
 - On this model, **never flash a blank vbmeta**: it bricks the device. Back up your partitions before flashing anything.
-- The test systems allow passwordless root on the USB link (RAM-only, for testing). Not for daily use.
+- The system allows passwordless root over the USB link and passwordless `sudo`. It is a test setup, not a secure one.
+- Raising the big cores' speed has frozen the tablet.
+
+## Similar projects
+
+- [librehat/gta8-sm-x200-linux](https://github.com/librehat/gta8-sm-x200-linux): Nura (formerly postmarketOS) with
+  Plasma Mobile on the same tablet. Its status list is further along on sound, sensors, fast charging, camera and sleep.
+- [encipherdev/linux-7.1-ums512](https://github.com/encipherdev/linux-7.1-ums512): Linux 7.1 on the same tablet.
 
 ## License
 
@@ -105,5 +132,7 @@ from the Armbian `uwe5622` Wi-Fi driver.
 ## Credits
 
 Built by Jake using Claude Code.
+
+The desktop look is [Chicago95](https://github.com/grassmunk/Chicago95).
 
 Thanks to the UBports, postmarketOS (now Nura) and Armbian communities, and to Samsung for publishing the kernel source.

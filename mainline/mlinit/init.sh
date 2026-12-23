@@ -51,6 +51,7 @@ fi
   log "mmc: $(ls /sys/class/block | grep mmc | wc -l) block devices, ro flags: $(cat /sys/class/block/mmcblk0/ro 2>/dev/null)/$(cat /sys/class/block/mmcblk0p37/ro 2>/dev/null)"
   log "mmc card: $(cat /sys/class/block/mmcblk0/device/name 2>/dev/null) size $(cat /sys/class/block/mmcblk0/size 2>/dev/null) sectors, timing $(cat /sys/kernel/debug/mmc0/ios 2>/dev/null | grep -i timing)"
   for b in /sys/class/block/mmcblk0p*; do [ -e "$b" ] && grep -h PARTNAME $b/uevent; done | tr '\n' ' ' | head -c 900 | while read -r l; do log "parts: $l"; done
+  # Dec 19 (Jake OK'd): FIRST eMMC WRITE TEST, only with bootarg gta8.emmcwrite=pad2 and only on the 6 MiB all-zero
   # "pad2" partition: check zeros, write 4 MiB random, drop caches, read back, compare sha256, set ro again.
   # Ubuntu Touch then compares the logged sha and writes the zeros back.
   if grep -q 'gta8.emmcwrite=pad2' /proc/cmdline; then

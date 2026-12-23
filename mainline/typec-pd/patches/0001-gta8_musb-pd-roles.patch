@@ -1,0 +1,103 @@
+--- a/ml-usb/gta8_musb.c	2026-12-22 05:39:12.205992800 -0600
++++ b/ml-usb/gta8_musb.c	2026-12-22 05:39:12.613568200 -0600
+@@ -231,7 +231,7 @@
+ 	struct regulator *vbus;
+ 	struct delayed_work vbus_work;
+ 	struct delayed_work vbus_watch;
+-	int watch_hit, watch_miss;
++	int watch_hit, watch_miss, pd_seen;
+ 	unsigned int vbus_tries;
+ 	bool vbus_on;
+ #endif
+@@ -829,8 +829,46 @@
+ 		return -1;
+ 	return v & 0x1f;
+ }
++
++/* USB Power Delivery (typec-pd/gta8-pd.ko) tells us the roles. owns = it switches the 5 V boost, we do not.
++ * Only typec_state (for usb-auto.sh) follows the PD data role; our own boost still needs the raw state 5. */
++static bool gta8_pd_on, gta8_pd_owns, gta8_pd_att, gta8_pd_src, gta8_pd_host;
++static DEFINE_MUTEX(gta8_pd_lock);	/* gta8_g against bind/unbind */
++static bool gta8_pd_is_host(void)
++{
++	return READ_ONCE(gta8_pd_on) && READ_ONCE(gta8_pd_att) && READ_ONCE(gta8_pd_host);
++}
++
++int gta8_usb_pd_update(bool active, bool owns_vbus, bool attached, bool source, bool host);
++int gta8_usb_pd_update(bool active, bool owns_vbus, bool attached, bool source, bool host)
++{
++	bool take = active && owns_vbus && !gta8_pd_owns;
++
++	WRITE_ONCE(gta8_pd_att, attached);
++	WRITE_ONCE(gta8_pd_src, source);
++	WRITE_ONCE(gta8_pd_host, host);
++	WRITE_ONCE(gta8_pd_owns, active && owns_vbus);
++	WRITE_ONCE(gta8_pd_on, active);
++	if (!take)
++		return 0;
++	mutex_lock(&gta8_pd_lock);
++	if (gta8_g) {
++		cancel_delayed_work_sync(&gta8_g->vbus_watch);
++		cancel_delayed_work_sync(&gta8_g->vbus_work);
++		if (gta8_g->vbus_on && !regulator_disable(gta8_g->vbus))
++			gta8_g->vbus_on = false;
++		schedule_delayed_work(&gta8_g->vbus_watch, HZ / 5);
++	}
++	mutex_unlock(&gta8_pd_lock);
++	pr_info("gta8-usb: the PD driver has the 5 V boost now\n");
++	return 0;
++}
++EXPORT_SYMBOL_GPL(gta8_usb_pd_update);
++
+ static int gta8_tc_state_get(char *buf, const struct kernel_param *kp)
+ {
++	if (READ_ONCE(gta8_pd_on) && READ_ONCE(gta8_pd_att))
++		return sprintf(buf, "%d\n", READ_ONCE(gta8_pd_host) ? 5 : 2);
+ 	return sprintf(buf, "%d\n", gta8_tc_state());
+ }
+ static const struct kernel_param_ops gta8_tc_state_ops = { .get = gta8_tc_state_get };
+@@ -946,7 +984,7 @@
+ 		return;
+ 	}
+ 	gta8_tc_log();
+-	if (gta8_g && gta8_g->vbus_on && gta8_role_cycle && (devctl & MUSB_DEVCTL_BDEVICE) &&
++	if (gta8_g && (gta8_g->vbus_on || gta8_pd_is_host()) && gta8_role_cycle && (devctl & MUSB_DEVCTL_BDEVICE) &&
+ 	    gta8_role_cycles_done && gta8_role_cycles_done <= gta8_role_retries &&
+ 	    time_after(jiffies, gta8_role_cycle_at + 15 * HZ))
+ 		gta8_role_cycle_run("retry: still B-device");
+@@ -959,7 +997,7 @@
+ 	struct gta8_musb *g = container_of(to_delayed_work(w), struct gta8_musb, vbus_work);
+ 	int ret;
+ 
+-	if (g->vbus_on || !g->vbus)
++	if (g->vbus_on || !g->vbus || READ_ONCE(gta8_pd_owns))
+ 		return;
+ 	ret = regulator_enable(g->vbus);
+ 	if (!ret) {
+@@ -1003,6 +1041,14 @@
+ 	struct gta8_musb *g = container_of(to_delayed_work(w), struct gta8_musb, vbus_watch);
+ 	int s = gta8_tc_state();
+ 
++	/* host by PD contract: the 5 V comes from the hub or from the PD driver, we only start the session */
++	g->pd_seen = gta8_pd_is_host() ? min(g->pd_seen + 1, 3) : 0;
++	if (g->pd_seen == 2)
++		gta8_role_cycle_run("power delivery");
++	if (READ_ONCE(gta8_pd_owns) || (g->pd_seen && !g->vbus_on)) {
++		schedule_delayed_work(&g->vbus_watch, HZ / 5);
++		return;
++	}
+ 	if (g->vbus_on) {
+ 		g->watch_hit = 0;
+ 		g->watch_miss = s == 5 ? 0 : g->watch_miss + 1;
+@@ -1408,9 +1454,11 @@
+ 	cancel_delayed_work_sync(&gta8_role_work);	/* it uses gta8_g */
+ #if GTA8_HOST
+ 	if (gta8_host) {
++		mutex_lock(&gta8_pd_lock);
+ 		cancel_delayed_work_sync(&g->vbus_watch);	/* first: it queues vbus_work */
+ 		cancel_delayed_work_sync(&g->vbus_work);
+ 		gta8_g = NULL;
++		mutex_unlock(&gta8_pd_lock);
+ 		if (g->vbus_on)
+ 			regulator_disable(g->vbus);
+ 		gta8_tc_restore();

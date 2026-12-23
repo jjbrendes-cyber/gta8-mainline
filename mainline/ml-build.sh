@@ -16,19 +16,24 @@ tr -d "\r" < $G/ml-add-usb.sh | bash
 tr -d "\r" < $G/ml-add-power.sh | bash
 tr -d "\r" < $G/ml-add-fgu.sh | bash
 tr -d "\r" < $G/ml-add-eicfix.sh | bash	# PMIC EIC: skip unmapped lines (test 90 Oops)
+tr -d "\r" < $G/ml-add-gpiofix.sh | bash	# gpio-sprd: mask + clear all GPIO irqs at probe (test 136 irq storm after kexec)
 # Display choice: default = gta8-disp bring-up + simpledrm; DISP=drm = real DRM/KMS (display/drm: sprd ums512 DPU/DSI + HX83102E panel)
 if [ "$DISP" = drm ]; then
 	echo "DISP=drm: real DRM driver instead of gta8-disp"
 	(cd ~/code/mainline && rm -f drivers/misc/gta8-disp.c drivers/misc/gta8_panel_init.h && sed -i '/gta8-disp/d' drivers/misc/Makefile)
 	cp $G/display/drm/0001-drm-sprd-ums512-gta8.patch /tmp/; tr -d "\r" < $G/display/drm/ml-add-drm.sh > /tmp/ml-add-drm.sh; ML=~/code/mainline bash /tmp/ml-add-drm.sh
+	tr -d "\r" < $G/ml-add-dsiwait.sh | bash
 else
 	git -C ~/code/mainline apply --reverse --check $G/display/drm/0001-drm-sprd-ums512-gta8.patch 2>/dev/null && git -C ~/code/mainline apply -R $G/display/drm/0001-drm-sprd-ums512-gta8.patch && echo "removed DRM patch"
 	tr -d "\r" < $G/ml-add-display.sh | bash
 fi
 tr -d "\r" < $G/ml-add-touch.sh | bash
 tr -d "\r" < $G/ml-add-gpu.sh | bash
+tr -d "\r" < $G/ml-add-thermal.sh | bash
 # SHUB=1 (Dec 18): CM4 sensor hub driver sensors/gta8-shub.c (bootarg gta8_shub.stage=0 log-only / 1 handshake / 2 accel); otherwise keep it out of the tree
 if [ "$SHUB" = 1 ]; then tr -d "\r" < $G/sensors/ml-add-shub.sh | bash; else (cd ~/code/mainline && rm -f drivers/misc/gta8-shub.c && sed -i "/gta8-shub/d" drivers/misc/Makefile); fi
+# PMWDT=1 (Dec 19, Flash readiness 2): gta8-pmwdt = mainline sends "watchdog on" to the CM4 on sbuf ch6 (stock handoff) + PMIC wdt monitor; otherwise out of the tree
+if [ "$PMWDT" = 1 ]; then tr -d "\r" < $G/ml-add-pmwdt.sh | bash; else (cd ~/code/mainline && rm -f drivers/misc/gta8-pmwdt.c && sed -i "/gta8-pmwdt/d" drivers/misc/Makefile); fi
 # CHG=1: SGM41542 charger on AP I2C4 (charger/), driver patched read-only (bootarg sgm41542_charger.gta8_rw=1 = stock writes)
 if [ "$CHG" = 1 ]; then tr -d "\r" < $G/charger/ml-add-charger.sh | bash; else git -C ~/code/mainline checkout -q drivers/power/supply/sgm41542_charger.c; fi
 ML=~/code/mainline
@@ -42,6 +47,12 @@ else
 	rm -rf $ML/drivers/net/wireless/uwe5622; sed -i '/uwe5622/d' $ML/drivers/net/wireless/Makefile $ML/drivers/net/wireless/Kconfig
 	tr -d "\r" < $G/wifi/ml-add-wcn.sh | bash
 	[ "$DATACHAN" = 1 ] && { cp $G/wifi/datachan/patches/0001-unisoc-wcn-datachan.patch /tmp/ 2>/dev/null; tr -d "\r" < $G/wifi/datachan/ml-add-datachan.sh > /tmp/ml-add-datachan.sh; bash /tmp/ml-add-datachan.sh; }
+fi
+# Dec 22: two Wi-Fi sleep messages every ~4 s were half of the kernel log
+if [ "$WIFI" = uwe ]; then
+	Q=$ML/drivers/net/wireless/uwe5622/unisocwcn/sleep/sdio_int.c
+	sed -i -e 's/SLP_MGR_INFO("PUB_INT_STS0-0x%x\\n", /pr_debug("[slp_mgr]PUB_INT_STS0-0x%x\\n", /' -e 's/SLP_MGR_INFO("irq_cnt%d!!", /pr_debug("[slp_mgr]irq_cnt%d\\n", /' $Q
+	[ "$(grep -c 'pr_debug("\[slp_mgr\]' $Q)" = 2 ] && echo "slp_mgr: 2 messages quiet" || { echo "slp_mgr quiet FAILED"; exit 1; }
 fi
 tr -d '\r' < $G/ml-make-dts.sh | bash
 # tiny initramfs
@@ -64,10 +75,13 @@ if [ "$BT" = 1 ]; then	# BT PSKEY/RF ini (tablet's /vendor/etc, proprietary, loc
 fi
 tr -d '\r' < $G/mlinit/init.sh > $R/init; chmod 755 $R/init $R/bin/busybox
 tr -d '\r' < $G/distro/switch-to-alpine.sh > $R/bin/switch-to-alpine.sh; chmod 755 $R/bin/switch-to-alpine.sh
+# Dec 21: PERSIST=1 = data-file creator + empty ext4 templates (used only with gta8.persist=1) + the current boot scripts
+if [ "$PERSIST" = 1 ]; then tr -d '\r' < $G/distro/persist/add-to-initramfs.sh > /tmp/add-persist.sh; bash /tmp/add-persist.sh $R $G/distro; fi
 cd ~/code/mainline
 [ -f .config ] || make -s defconfig
 S=scripts/config
-$S -d MODULES -e PRINTK_TIME -e DEVTMPFS -e BLK_DEV_INITRD \
+# MODULES on since Dec 22: later drivers can be loaded live (insmod), without a flash
+$S -e MODULES -e MODULE_UNLOAD -d MODVERSIONS -d MODULE_SIG -e THERMAL -e THERMAL_OF -e SPRD_THERMAL -e DEVFREQ_THERMAL -e DEVFREQ_GOV_SIMPLE_ONDEMAND -e USB_ROLE_SWITCH -e TYPEC -e TYPEC_TCPM -e ZRAM -e ZRAM_BACKEND_LZ4 -e ZRAM_BACKEND_ZSTD -e LRU_GEN -e LRU_GEN_ENABLED -d LOCALVERSION_AUTO -e PRINTK_TIME -e DEVTMPFS -e BLK_DEV_INITRD \
    --set-str INITRAMFS_SOURCE "$R" -e INITRAMFS_COMPRESSION_NONE \
    -d SOUND -d WLAN -d BT -d MEDIA_SUPPORT -d VIRTUALIZATION \
    -e MMC_SDHCI_SPRD -e SPI_SPRD_ADI -e HWSPINLOCK_SPRD -e MFD_SC27XX_PMIC -e IIO -e SC27XX_ADC -e NVMEM -e NVMEM_SC27XX_EFUSE -e GPIOLIB -e GPIO_PMIC_EIC_SPRD -e GPIO_SPRD -e KEYBOARD_GPIO -e INPUT_EVDEV -e SPI -e SPI_SPRD -e GPIO_EIC_SPRD -e FW_LOADER -e INPUT_TOUCHSCREEN -e POWER_SUPPLY -e FUEL_GAUGE_SC27XX -e DRM -e DRM_SIMPLEDRM -e DRM_PANFROST -e PWRSEQ_SIMPLE -e REGULATOR_FIXED_VOLTAGE -e DRM_FBDEV_EMULATION -d FB_SIMPLE -e FRAMEBUFFER_CONSOLE -d DRM_SPRD -d DRM_LIMA -d DRM_NOUVEAU -d DRM_AMDGPU -d DRM_RADEON -d DRM_MSM -d DRM_TEGRA -d DRM_ROCKCHIP -d DRM_EXYNOS -d DRM_MESON -d DRM_SUN4I -d DRM_I2C_NXP_TDA998X -e USB_SUPPORT -e USB_GADGET -e USB_MUSB_HDRC -e USB_MUSB_GADGET -e MUSB_PIO_ONLY -e USB_PHY -e NOP_USB_XCEIV \
@@ -82,6 +96,8 @@ if [ "$WIFI" = uwe ]; then
 fi
 # Dec 19 review: hang detectors so a stuck task/CPU at restart shows in last_kmsg (tests 119/121 froze silently)
 $S -e LOCKUP_DETECTOR -e SOFTLOCKUP_DETECTOR -e DETECT_HUNG_TASK --set-val DEFAULT_HUNG_TASK_TIMEOUT 30
+# Dec 20: kexec for mainline->mainline rehearsal (was only implicit from defconfig)
+$S -e KEXEC_CORE -e KEXEC -d KEXEC_FILE -e HOTPLUG_CPU   # no KEXEC_FILE: kexec-tools would take the file syscall, ignore --dtb and drop all bootargs (checker, Dec 20)
 if [ "$CHG" = 1 ]; then $S -e I2C_SPRD -e CHARGER_SGM41542; else $S -d CHARGER_SGM41542 -d I2C_SPRD; fi
 # SND=1 (Dec 18, sound/NOTES.md): USB audio class (needs USBHOST=1 to be useful) + AP I2C3 + i2c-dev for the speaker-amp ID probe
 if [ "$SND" = 1 ]; then $S -e SOUND -e SND -e SND_USB -e SND_USB_AUDIO -d SND_SOC -d SND_DRIVERS -d SND_PCI -d SND_SPI -d SND_HDA_CORE -e I2C_SPRD -e I2C_CHARDEV; fi
@@ -96,6 +112,16 @@ if [ "$DISP" = drm ]; then
 else
 	$S -d DRM_SPRD -d DRM_PANEL_GTA8_HX83102E
 fi
+# Dec 21: SLIM=1 drops the other SoC families (defconfig carries ~50) so the Image fits the 64 MiB boot
+# partition (was 77.6 MB). ARCH_SUNXI stays: the uwe5622 port keys code paths off it. Undo: cp ~/code/config-before-slim-1221 .config
+if [ "$SLIM" = 1 ]; then
+	for p in $(grep -oE "^config ARCH_[A-Z0-9_]+" arch/arm64/Kconfig.platforms | awk '{print $2}' | grep -vE "^ARCH_(SPRD|SUNXI)$"); do $S -d $p; done
+	$S -d VIRTUALIZATION -d KVM -d XEN -d HYPERV
+fi
+# Dec 21: FORCECMD="..." = built-in cmdline that ignores the bootloader's (for a FLASHED boot.img: LK may rewrite
+# /chosen/bootargs and drop the failsafe). Unset = cmdline from the dtb as before.
+if [ -n "$FORCECMD" ]; then $S --set-str CMDLINE "$FORCECMD" -e CMDLINE_FORCE
+else $S --set-str CMDLINE "" -d CMDLINE_FORCE; fi
 make -s olddefconfig
 [ "$WIFI" = uwe ] && grep -E '^CONFIG_(WLAN|CFG80211|SPARD_WLAN_SUPPORT|GTA8_WIFI_DEVICE_UWE5622|WCN_BSP_DRIVER_BUILDIN|WLAN_UWE5622|RK_WIFI_DEVICE_UWE562[12]|AW_WIFI_DEVICE_UWE5622|AW_BIND_VERIFY|RFKILL|BT|BT_HCIUART|BT_HCIUART_H4|BT_HCIVHCI|TTY_OVERY_SDIO|TTY_OVERY_SDIO_BT_VENDOR_INIT)=' .config || true
 grep -E '^CONFIG_(USB|USB_HID|USB_MUSB_DUAL_ROLE|I2C_SPRD|CHARGER_SGM41542|MODULES|INITRAMFS_SOURCE|USB_MUSB_HDRC|USB_MUSB_GADGET|MUSB_PIO_ONLY|NOP_USB_XCEIV|USB_CONFIGFS_RNDIS|USB_GADGET|MMC_SDHCI_SPRD)=' .config || true

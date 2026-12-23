@@ -27,10 +27,12 @@ mkconf() {   # $1 = wm; writes /run/distro/<wm>.conf for the current ROTATE/SCAL
       echo "seat * hide_cursor 3000"
       echo "focus_follows_mouse no"
       echo "exec foot"
+      [ -x /usr/local/bin/desktop ] && [ ! -e /etc/no-desktop ] && echo "exec /usr/local/bin/desktop"   # Debian + Chicago95; off: touch /etc/no-desktop
       [ -n "$KBD" ] && echo "exec $KBD -L 220 -H 280"
       printf '%s\n' 'bar {' '  position top' '  font pango:DejaVu Sans 11' '  status_command /etc/distro/status.sh' '}'
       echo "bindsym Mod4+Return exec foot"
       echo "bindsym Mod4+q kill"
+      echo "bindsym XF86PowerOff exec /usr/local/bin/power-menu"
       echo "bindsym Mod4+k exec pkill -USR1 -f wvkbd"
     } > /run/distro/sway.conf
   else

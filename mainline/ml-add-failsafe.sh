@@ -17,6 +17,7 @@ cat > drivers/misc/gta8-failsafe.c <<'C'
 #include <linux/kernel.h>
 #include <linux/moduleparam.h>
 #include <linux/printk.h>
+#include <linux/err.h>
 #include <linux/reboot.h>
 #include <linux/delay.h>
 #include <linux/timer.h>
@@ -148,6 +149,9 @@ void __weak gta8_gpu_restore(void) { }
 #define SC2730_RST_STATUS	0x1bac
 #define SC2730_SWRST_CTRL0	0x1bf8
 #define SC2730_SOFT_RST_HW	0x1824
+#define SC2730_PWR_PD_HW	0x1820	/* bit 0 = power off (vendor sc27xx-poweroff.c) */
+#define SC2730_SLP_CTRL		0x1a48
+#define SC2730_LDO_XTL_EN	BIT(2)
 #define HWRST_STATUS_NORMAL	0x40
 /* Dec 19 (tests 103-124 re-read): with RSTOFF (119/123/124) our 2 ms AP-watchdog restart never reset the chip;
  * LK's first boot was Jake's 7 s Power+VolDown (is_7s_reset, 'manual_dump 0x0c', raw 0x2f1). With the PMIC wdt
@@ -253,6 +257,20 @@ static struct notifier_block gta8_restart_nb = {
 	.notifier_call = gta8_wdt_restart,
 	.priority = 255,
 };
+/* Dec 21: power off = the vendor's two PMIC writes (sc27xx_poweroff_do_poweroff, sc2730_data). Runs with irqs off on
+ * one CPU, like the restart path. If the PMIC ignores it, the AP watchdog (feeding stopped) restarts the tablet. */
+static int gta8_power_off(struct sys_off_data *data)
+{
+	if (!adi)
+		return NOTIFY_DONE;
+	gta8_mark_normal_reboot();
+	pr_emerg("gta8-failsafe: power off via PMIC\n");
+	gta8_adi_wr(SC2730_SLP_CTRL, SC2730_LDO_XTL_EN);
+	gta8_adi_wr(SC2730_PWR_PD_HW, BIT(0));
+	mdelay(2000);
+	pr_emerg("gta8-failsafe: still on - the PMIC did not power off\n");
+	return NOTIFY_DONE;
+}
 /* Dec 19 (test 119 hung in reboot): stop feeding as soon as any restart/poweroff starts, so a hang in the
  * device-shutdown path still ends in a watchdog reset within gta8_failsafe s. */
 static int gta8_stop_feed(struct notifier_block *nb, unsigned long mode, void *cmd)
@@ -306,6 +324,8 @@ static int __init gta8_failsafe_init(void)
 	pr_info("gta8-failsafe: restart path = %s\n", pmicrst ? "PMIC soft reset (stock), AP watchdog fallback" : "AP watchdog");
 	register_restart_handler(&gta8_restart_nb);
 	register_reboot_notifier(&gta8_reboot_nb);
+	if (IS_ERR(register_sys_off_handler(SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_FIRMWARE + 1, gta8_power_off, NULL)))
+		pr_err("gta8-failsafe: no power off handler\n");
 	pr_info("gta8-failsafe: AP watchdog armed, hard reset in %u s (never fed). after: ctrl 0x%x load 0x%x%04x\n",
 		secs, readl(w + W_CTRL), readl(w + W_LOAD_HIGH), readl(w + W_LOAD_LOW));
 	return 0;

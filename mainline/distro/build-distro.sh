@@ -59,7 +59,7 @@ PKGS="alpine-base busybox-extras dropbear dropbear-scp openssh-sftp-server doas
  mesa-dri-gallium mesa-egl mesa-gbm mesa-gles
  iw wireless-regdb wpa_supplicant
  dbus bluez bluez-alsa bluez-alsa-utils alsa-utils
- evtest drm_info"
+ evtest drm_info kexec-tools"
 if [ "${REUSE:-0}" = 1 ] && [ -f "$ROOT/lib/apk/db/installed" ]; then echo "REUSE=1: keeping $ROOT"; else
 newroot "$ROOT"
 apkr "$ROOT" aarch64 --initdb add $PKGS
@@ -155,7 +155,7 @@ fi  # REUSE
 for f in $(cd "$WIN/rootfs" && find . -type f); do
   mkdir -p "$ROOT/$(dirname "$f")"; tr -d '\r' < "$WIN/rootfs/$f" > "$ROOT/$f"
 done
-chmod 755 "$ROOT"/etc/distro/*.sh; chmod 755 "$ROOT"/usr/local/bin/wifi "$ROOT"/usr/local/bin/bt-audio
+chmod 755 "$ROOT"/etc/distro/*.sh; chmod 755 "$ROOT"/usr/local/bin/wifi "$ROOT"/usr/local/bin/bt-audio "$ROOT"/usr/local/bin/ml-kexec-self "$ROOT"/usr/local/bin/power-menu "$ROOT"/usr/local/bin/storage
 # Wi-Fi firmware for the uwe5622 kernel (proprietary: from the tablet, local only - lives in wifi/fw, never published)
 F=$WIN/../wifi/fw
 if [ -f $F/wcnmodem.bin ]; then mkdir -p "$ROOT/lib/firmware"; cp $F/wcnmodem.bin "$ROOT/lib/firmware/"

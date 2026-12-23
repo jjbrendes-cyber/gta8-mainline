@@ -21,6 +21,12 @@
 		reset-gpios = <&ap_gpio 143 GPIO_ACTIVE_LOW>, <&ap_gpio 95 GPIO_ACTIVE_LOW>;
 		post-power-on-delay-ms = <20>;
 		power-off-delay-us = <200000>;
+		/* 32 kHz clock of the WCN chip (vendor sprd-marlin3 clk_32k/source/enable). The 4.14 kernel left it on across
+		 * kexec; after a real cold boot it is off and the SDIO card never answers (proven live Dec 21). */
+		clocks = <&aonapb_gate CLK_AUX0_EB>;
+		clock-names = "ext_clock";
+		assigned-clocks = <&aon_clk CLK_AUX0>;
+		assigned-clock-parents = <&ext_32k>;
 	};
 };
 
